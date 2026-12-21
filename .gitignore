@@ -1,0 +1,6 @@
+/build/
+.DS_Store
+/NoSleep*/
+*.log
+*.app/
+/AUDIT-*.md
