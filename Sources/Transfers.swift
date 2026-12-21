@@ -160,7 +160,9 @@ enum DroppedFiles {
 class FileDropView: NSView {
     var receiveDrop: ((NSPasteboard) -> Bool)?
     var dragHover: ((Bool) -> Void)?
-    private var valid = false
+    private var sequence: Int?
+    private var supported = false
+    private var operation: NSDragOperation = []
     private var targeted = false
 
     override init(frame: NSRect) {
@@ -177,35 +179,60 @@ class FileDropView: NSView {
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        valid = receiveDrop != nil && !(sender.draggingSource is NSTableView) && DroppedFiles.supports(sender.draggingPasteboard)
+        sequence = sender.draggingSequenceNumber
+        supported = receiveDrop != nil && !(sender.draggingSource is NSTableView) && DroppedFiles.supports(sender.draggingPasteboard)
         let op = draggingUpdated(sender)
-        trace("files", "entered target=\(type(of: self)) supported=\(valid) mask=\(sender.draggingSourceOperationMask.rawValue) operation=\(op.rawValue)")
+        trace("files", "entered target=\(type(of: self)) id=\(sender.draggingSequenceNumber) supported=\(supported) mask=\(sender.draggingSourceOperationMask.rawValue) operation=\(op.rawValue)")
         return op
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let op = valid ? DroppedFiles.operation(mask: sender.draggingSourceOperationMask) : []
-        updateTarget(!op.isEmpty)
-        return op
+        guard sequence == sender.draggingSequenceNumber else { return [] }
+        operation = supported ? DroppedFiles.operation(mask: sender.draggingSourceOperationMask) : []
+        updateTarget(!operation.isEmpty)
+        return operation
     }
 
     override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        !draggingUpdated(sender).isEmpty
+        let accepted = canCommit(sender)
+        trace("files", "prepare target=\(type(of: self)) id=\(sender.draggingSequenceNumber) mask=\(sender.draggingSourceOperationMask.rawValue) accepted=\(accepted)")
+        return accepted
     }
 
-    override func draggingExited(_ sender: (any NSDraggingInfo)?) { resetDrop() }
-    override func draggingEnded(_ sender: any NSDraggingInfo) { resetDrop() }
+    // Negotiate during entered/updated. At mouse-up the source may have
+    // cleared its mask. Only commit the last accepted operation for this drag.
+    private func canCommit(_ sender: any NSDraggingInfo) -> Bool {
+        guard sequence == sender.draggingSequenceNumber, !operation.isEmpty else { return false }
+        let mask = sender.draggingSourceOperationMask
+        return mask.isEmpty || mask.contains(operation)
+    }
 
-    func resetDrop() {
-        valid = false
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        if let sender, sequence != sender.draggingSequenceNumber { return }
+        resetDrop(reason: "exited")
+    }
+
+    override func draggingEnded(_ sender: any NSDraggingInfo) {
+        guard sequence == sender.draggingSequenceNumber else { return }
+        resetDrop(reason: "ended")
+    }
+
+    func resetDrop(reason: String = "reset") {
+        if let sequence {
+            trace("files", "\(reason) target=\(type(of: self)) id=\(sequence) operation=\(operation.rawValue)")
+        }
+        sequence = nil
+        supported = false
+        operation = []
         updateTarget(false)
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        defer { resetDrop() }
-        guard !draggingUpdated(sender).isEmpty, let receiveDrop else { return false }
+        guard sequence == sender.draggingSequenceNumber else { return false }
+        defer { resetDrop(reason: "finished") }
+        guard canCommit(sender), let receiveDrop else { return false }
         let accepted = receiveDrop(sender.draggingPasteboard)
-        trace("files", "drop target=\(type(of: self)) accepted=\(accepted)")
+        trace("files", "drop target=\(type(of: self)) id=\(sender.draggingSequenceNumber) accepted=\(accepted)")
         return accepted
     }
 }

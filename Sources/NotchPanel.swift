@@ -501,6 +501,7 @@ final class NotchPanel: NSObject {
                                 opacityFrom: Float = 1, opacityTo: Float = 1) {
         guard notchDepth > 0 else { topBandChanged?(nil); return }
         let band = IslandTopBand(frame: IslandSilhouette.menuBarFrame(anchor: anchor, canvas: canvas, notchDepth: notchDepth),
+                                 panelFrame: IslandSilhouette.panelFrame(anchor: anchor, canvas: canvas),
                                  path: IslandSilhouette.menuBarPath(path, canvas: canvas),
                                  frames: frames.map { IslandSilhouette.menuBarPath($0, canvas: canvas) },
                                  duration: duration, opacityFrom: opacityFrom, opacityTo: opacityTo)

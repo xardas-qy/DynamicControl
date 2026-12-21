@@ -14,7 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var overPanel = false
     private let shelfReceiver = FileShelfReceiver()
     private var filePicker: NSOpenPanel?
-    private var receivingFiles = false
+    private enum DropTarget { case notch, panel }
+    private var dropTargets: Set<DropTarget> = []
     private var shelfVisibleUntil: TimeInterval = 0
     private let notifications = NotificationModule()
     private let defaults = UserDefaults.standard
@@ -84,7 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notch.openInbox = { [weak self] in self?.openInbox() }
         shelfReceiver.deliver = { [weak self] in self?.stageFiles($0) }
         notch.receiveDrop = { [weak self] in self?.shelfReceiver.accept($0) ?? false }
-        notch.dragHover = { [weak self] in self?.incomingDrag($0) }
+        notch.dragHover = { [weak self] in self?.incomingDrag($0, target: .notch) }
         interactiveNotch = notch
         notch.hoverChanged = { [weak self] inside in
             self?.overNotch = inside
@@ -207,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             panel = nil
             overNotch = false
             overPanel = false
-            receivingFiles = false
+            dropTargets.removeAll()
             shelfVisibleUntil = 0
             hoverTask?.cancel()
             swipeDiagnostic?.cancel()
@@ -307,18 +308,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel?.updateControls()
     }
 
-    private func incomingDrag(_ inside: Bool) {
-        receivingFiles = inside
+    private func incomingDrag(_ inside: Bool, target: DropTarget) {
+        if inside {
+            dropTargets.insert(target)
+        } else {
+            dropTargets.remove(target)
+            if dropTargets.isEmpty, runningServices {
+                interactiveNotch?.refreshHoverLocation()
+                overPanel = panel?.containsPointer == true
+            }
+        }
         scheduleHover()
     }
 
     private func scheduleHover() {
         hoverTask?.cancel()
         guard runningServices, !activity.isDraggingFiles else { return }
-        if receivingFiles {
+        if !dropTargets.isEmpty {
             hoverTask = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-                guard let self, receivingFiles, runningServices else { return }
+                guard let self, !dropTargets.isEmpty, runningServices else { return }
                 activity.previewFileDrop()
                 refreshPanel()
             }
@@ -390,7 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 panel.enableDownloads = { [weak self] in self?.startDownloads() }
                 panel.receiveDrop = { [weak self] in self?.shelfReceiver.accept($0) ?? false }
-                panel.dragHover = { [weak self] in self?.incomingDrag($0) }
+                panel.dragHover = { [weak self] in self?.incomingDrag($0, target: .panel) }
                 panel.fileDragChanged = { [weak self, weak panel] dragging in
                     guard let self, self.runningServices, self.panel === panel else { return }
                     self.hoverTask?.cancel()

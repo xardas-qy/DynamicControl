@@ -34,6 +34,7 @@ struct StabilityChecks {
         hudReplacementInput()
         keyboardLayoutSwitching()
         islandGeometry()
+        notchDropArea()
         islandContentLayout()
         panelRecoveryBudget()
         fileTransfers()
@@ -106,6 +107,23 @@ struct StabilityChecks {
             precondition(content.frame == expected)
         }
         print("AppKit lays out all content below the notch, including after resizing and screen changes")
+    }
+
+    private static func notchDropArea() {
+        let notch = CGRect(x: 562, y: 798, width: 156, height: 34)
+        let opening = CGRect(x: 454, y: 648, width: 371, height: 184)
+        let settled = CGRect(x: 465, y: 657, width: 350, height: 175)
+        var area = NotchDropArea()
+        precondition(area.update(notch: notch, expanded: opening, dragging: false) == notch)
+        precondition(area.update(notch: notch, expanded: nil, dragging: true) == notch)
+        precondition(area.update(notch: notch, expanded: opening, dragging: true) == opening)
+        let held = area.update(notch: notch, expanded: settled, dragging: true)
+        precondition(held.contains(CGPoint(x: 460, y: 814)) && held.contains(CGPoint(x: 810, y: 680)))
+        precondition(held.contains(notch) && held.contains(settled))
+        precondition(area.update(notch: notch, expanded: settled, dragging: false) == notch && area.frame == nil)
+        precondition(area.update(notch: notch, expanded: settled, dragging: true) == settled)
+        precondition(area.update(notch: notch, expanded: nil, dragging: true) == notch)
+        print("One drop area covers the expanded menu bar and shelf throughout the gesture")
     }
 
     private static func islandGeometry() {
@@ -733,7 +751,7 @@ private final class ShelfDragInfo: NSObject, NSDraggingInfo {
     var draggingLocation: NSPoint { .zero }
     var draggedImageLocation: NSPoint { .zero }
     nonisolated var draggedImage: NSImage? { nil }
-    var draggingSequenceNumber: Int { 1 }
+    var draggingSequenceNumber = 1
     var draggingFormation: NSDraggingFormation = .none
     var animatesToDestination = false
     var numberOfValidItemsForDrop = 0
@@ -791,6 +809,28 @@ extension StabilityChecks {
         precondition(board.writeObjects(exported))
         precondition(DroppedFiles.read(board) == activity.transfers.files)
         print("Native URL drop, hover and drag-out round trip passed")
+        drag.draggingSequenceNumber = 2
+        drag.draggingSourceOperationMask = .every
+        precondition(notch.draggingEntered(drag) == .copy)
+        drag.draggingSourceOperationMask = []
+        precondition(notch.prepareForDragOperation(drag) && notch.performDragOperation(drag))
+        precondition(!notch.performDragOperation(drag))
+        drag.draggingSequenceNumber = 3
+        drag.draggingSourceOperationMask = .every
+        precondition(notch.draggingEntered(drag) == .copy)
+        notch.draggingExited(drag)
+        precondition(!notch.prepareForDragOperation(drag) && !notch.performDragOperation(drag))
+        drag.draggingSequenceNumber = 4
+        precondition(panel.draggingEntered(drag) == .copy)
+        drag.draggingSequenceNumber = 3
+        panel.draggingEnded(drag)
+        precondition(!panel.performDragOperation(drag))
+        drag.draggingSequenceNumber = 4
+        precondition(panel.draggingUpdated(drag) == .copy)
+        drag.draggingSourceOperationMask = .move
+        precondition(panel.draggingUpdated(drag).isEmpty)
+        precondition(!panel.prepareForDragOperation(drag) && !panel.performDragOperation(drag))
+        print("Cleared release mask, cancellations, stale callbacks and operation changes passed")
         board.clearContents()
         precondition(board.setPropertyList(["/tmp/legacy file.txt"], forType: DroppedFiles.filenames))
         drag.draggingSourceOperationMask = .generic

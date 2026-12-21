@@ -1,6 +1,22 @@
 import AppKit
 import QuartzCore
 
+struct NotchDropArea {
+    private(set) var frame: CGRect?
+
+    // The animation overshoots, then settles. Don't shrink the destination
+    // underneath the pointer until the drag has actually left or ended.
+    mutating func update(notch: CGRect, expanded: CGRect?, dragging: Bool) -> CGRect {
+        guard dragging, let expanded else {
+            frame = nil
+            return notch
+        }
+        let next = (frame ?? notch).union(expanded)
+        frame = next
+        return next
+    }
+}
+
 @MainActor
 final class InteractiveNotch {
     private let target = NotchHitButton()
@@ -14,6 +30,9 @@ final class InteractiveNotch {
     private var panelVisible = false
     private var draggingFiles = false
     private var notchSize = CGSize.zero
+    private var notchFrame: CGRect?
+    private var expandedFrame: CGRect?
+    private var dropArea = NotchDropArea()
     private var hoverFrame: CGRect?
     private var bandActive = false
 
@@ -32,12 +51,13 @@ final class InteractiveNotch {
         target.action = #selector(openNotifications)
         target.hoverChanged = { [weak self] inside in self?.setHovering(inside) }
         dropView.dragHover = { [weak self] inside in
-            self?.draggingFiles = inside
-            self?.dragHover?(inside)
-            self?.updateHighlight()
+            guard let self else { return }
+            draggingFiles = inside
+            updateDropArea()
+            dragHover?(inside)
+            updateHighlight()
         }
         target.frame = dropView.bounds
-        target.autoresizingMask = [.width, .height]
         dropView.addSubview(target)
         hitPanel.contentView = dropView
         // Keep the hit surface inside the notch even while the two blue edges expand beyond it.
@@ -76,7 +96,8 @@ final class InteractiveNotch {
         let frame = hit.insetBy(dx: -8, dy: 0)
         hoverFrame = frame
         if !bandActive { highlightPanel.setFrame(frame, display: false) }
-        hitPanel.setFrame(hit, display: false)
+        notchFrame = hit
+        updateDropArea()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if !bandActive { gradient.position = CGPoint(x: frame.width / 2, y: hit.height) }
@@ -115,14 +136,30 @@ final class InteractiveNotch {
     func setPanelVisible(_ visible: Bool) {
         guard panelVisible != visible else { return }
         panelVisible = visible
+        if visible, dropArea.frame != nil { hitPanel.orderFrontRegardless() }
         updateHighlight()
     }
 
     func refreshHoverLocation() {
-        setHovering(hitPanel.isVisible && hitPanel.frame.contains(NSEvent.mouseLocation), immediate: true)
+        setHovering(hitPanel.isVisible && notchFrame?.contains(NSEvent.mouseLocation) == true, immediate: true)
+    }
+
+    private func updateDropArea() {
+        guard let notchFrame else { return }
+        let frame = dropArea.update(notch: notchFrame, expanded: expandedFrame, dragging: draggingFiles)
+        // Keep the original AppKit drag destination over both halves while
+        // the shelf opens. Only the physical notch should respond to clicks.
+        let level: NSWindow.Level = dropArea.frame == nil ? NotchHoverWindow.normalLevel : .screenSaver
+        let changedLevel = hitPanel.level != level
+        if changedLevel { hitPanel.level = level }
+        if hitPanel.frame != frame { hitPanel.setFrame(frame, display: false) }
+        target.frame = notchFrame.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        if changedLevel, hitPanel.isVisible, dropArea.frame != nil { hitPanel.orderFrontRegardless() }
     }
 
     func setExpandedBand(_ band: IslandTopBand?) {
+        expandedFrame = band.map { $0.frame.union($0.panelFrame) }
+        updateDropArea()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         expansion.removeAllAnimations()
@@ -231,9 +268,10 @@ private final class NotchHitButton: NSButton {
 }
 
 private final class NotchHoverWindow: NSPanel {
+    static let normalLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        level = .init(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        level = Self.normalLevel
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .stationary, .ignoresCycle]
         backgroundColor = .clear
         isOpaque = false
