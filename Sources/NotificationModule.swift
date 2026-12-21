@@ -301,8 +301,9 @@ private final class NativeBannerSource: @unchecked Sendable {
                 for window in self.placements.keys { self.deferRestore(window) }
             }
             let finished = ProcessInfo.processInfo.systemUptime
-            trace("notifications", "scan end kind=\(self.kind) success=\(succeeded) elapsed_ms=\(Int((finished - start) * 1000))")
             self.schedule.complete(now: finished, succeeded: succeeded)
+            let retry = self.schedule.pending ? Int(((self.schedule.earliest - finished) * 1000).rounded()) : 0
+            trace("notifications", "scan end kind=\(self.kind) success=\(succeeded) elapsed_ms=\(Int((finished - start) * 1000)) retry_ms=\(retry)")
             self.armScan()
         }
         timer.fireDate = Date(timeIntervalSinceNow: delay)
@@ -521,7 +522,13 @@ struct BannerScanSchedule {
 
     mutating func complete(now: TimeInterval, succeeded: Bool) {
         consecutiveFailures = succeeded ? 0 : min(consecutiveFailures + 1, 4)
-        earliest = now + (succeeded ? 0.22 : pow(2, Double(consecutiveFailures)))
+        // A newly created window often times out once while its AX tree loads.
+        // Let one queued follow-up or new event through sooner. No polling.
+        if consecutiveFailures == 1 {
+            earliest = now + 0.35
+        } else {
+            earliest = now + (succeeded ? 0.22 : pow(2, Double(consecutiveFailures)))
+        }
     }
 }
 

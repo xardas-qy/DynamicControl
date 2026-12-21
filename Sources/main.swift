@@ -26,6 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var expiry: Task<Void, Never>?
     private var expiryDeadline: TimeInterval?
     private var statusItem: NSStatusItem?
+    private let displayAwake = DisplayAwake()
+    private var awakeItem: NSMenuItem?
     private var mediaItem: NSMenuItem?
     private var keyboardLayoutItem: NSMenuItem?
     private var keyboardLayoutStatusItem: NSMenuItem?
@@ -118,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !terminating else { return .terminateLater }
         terminating = true
         trace("app", "terminate requested")
+        displayAwake.setEnabled(false)
         resumeTask?.cancel()
         runningServices = false
         heartbeat?.cancel()
@@ -147,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        displayAwake.setEnabled(false)
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -169,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !terminating else { return }
         session.receive(name)
         trace("session", "event=\(name.rawValue) ready=\(session.canResume) running=\(runningServices)")
+        if !session.canResume && displayAwake.isEnabled { setDisplayAwake(false) }
         resumeTask?.cancel()
         if session.canResume {
             scheduleResume()
@@ -424,6 +429,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
+        awakeItem = addItem("Не гасить экран", action: #selector(toggleDisplayAwake), to: menu)
+        awakeItem?.toolTip = "До отключения, блокировки экрана, сна или выхода из DisplayControl"
+        menu.addItem(.separator())
         mediaItem = addItem("Заменять плашку громкости и яркости", action: #selector(toggleMedia), to: menu)
         let languageMenu = NSMenu(title: "Смена языка (Fn)")
         keyboardLayoutItem = addItem("Быстрая смена языка", action: #selector(toggleKeyboardLayout), to: languageMenu)
@@ -456,6 +464,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addItem("Выйти из DisplayControl", action: #selector(quit), to: menu)
         item.menu = menu
         statusItem = item
+    }
+
+    @objc private func toggleDisplayAwake() {
+        if displayAwake.isEnabled {
+            setDisplayAwake(false)
+        } else if !terminating, session.canResume, DesktopSession.desktopAvailable() {
+            setDisplayAwake(true)
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    private func setDisplayAwake(_ enabled: Bool) {
+        let success = displayAwake.setEnabled(enabled)
+        let active = displayAwake.isEnabled
+        awakeItem?.state = active ? .on : .off
+        awakeItem?.title = success ? "Не гасить экран" :
+            (active ? "Не удалось отключить режим. Повторить" : "Не удалось удержать экран. Повторить")
+        let label = active ? "DisplayControl — экран не гаснет" : "DisplayControl"
+        let icon = NSImage(systemSymbolName: active ? "cup.and.saucer.fill" : "macbook", accessibilityDescription: label)
+        icon?.isTemplate = true
+        statusItem?.button?.image = icon
+        statusItem?.button?.toolTip = success ? label : awakeItem?.title
+        if !success && session.canResume { NSSound.beep() }
     }
 
     private func makeAppearanceMenu() -> NSMenu {

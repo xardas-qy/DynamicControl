@@ -1,10 +1,16 @@
 import AppKit
 import CoreAudio
 import IOKit.hidsystem
+import IOKit.pwr_mgt
 
 @main
 struct StabilityChecks {
     static func main() {
+        if CommandLine.arguments.contains("--display-awake") {
+            checkSystemAssertion()
+            return
+        }
+        displayAwakeLifecycle()
         var session = DesktopSession()
         session.receive(NSWorkspace.willSleepNotification)
         session.receive(DesktopSession.locked)
@@ -37,6 +43,41 @@ struct StabilityChecks {
         headphoneRoutes()
         playbackTimeline()
         print("All stability checks passed")
+    }
+
+    @MainActor
+    private static func checkSystemAssertion() {
+        let screen = DisplayAwake()
+        guard screen.setEnabled(true), let id = screen.assertion else {
+            fatalError("macOS did not grant the display assertion")
+        }
+        let properties = IOPMAssertionCopyProperties(id)?.takeRetainedValue() as? [String: Any]
+        let released = screen.setEnabled(false)
+        precondition(released && !screen.isEnabled)
+        precondition(properties?[kIOPMAssertionTypeKey] as? String == kIOPMAssertionTypePreventUserIdleDisplaySleep)
+        precondition(IOPMAssertionCopyProperties(id)?.takeRetainedValue() == nil)
+        print("macOS granted and released PreventUserIdleDisplaySleep")
+    }
+
+    @MainActor
+    private static func displayAwakeLifecycle() {
+        var acquired = 0, released = 0
+        let screen = DisplayAwake(acquire: { id in
+            acquired += 1
+            id = 42
+            return acquired == 1 ? kIOReturnError : kIOReturnSuccess
+        }, release: { id in
+            precondition(id == 42)
+            released += 1
+            return released == 1 ? kIOReturnError : kIOReturnSuccess
+        })
+        precondition(!screen.isEnabled && screen.setEnabled(false))
+        precondition(!screen.setEnabled(true) && !screen.isEnabled)
+        precondition(screen.setEnabled(true) && screen.setEnabled(true) && acquired == 2)
+        precondition(!screen.setEnabled(false) && screen.isEnabled)
+        precondition(screen.setEnabled(false) && screen.setEnabled(false) && released == 2)
+        precondition(!screen.isEnabled)
+        print("Display assertion handles repeated toggles, denied creation and retry after release failure")
     }
 
     @MainActor
@@ -118,6 +159,16 @@ struct StabilityChecks {
     }
 
     private static func panelRecoveryBudget() {
+        var panel = PanelVisibility()
+        precondition(panel.check(ordered: true, visible: false, onActiveSpace: false, now: 0, afterGrace: false) == .replace)
+        precondition(panel.check(ordered: true, visible: false, onActiveSpace: true, now: 0.18, afterGrace: false) == .wait)
+        precondition(panel.check(ordered: true, visible: false, onActiveSpace: true, now: 0.53, afterGrace: true) == .fail)
+        precondition(panel.check(ordered: true, visible: true, onActiveSpace: true, now: 1.18, afterGrace: false) == .confirmed)
+        precondition(panel.check(ordered: true, visible: false, onActiveSpace: true, now: 1.5, afterGrace: false) == .wait)
+        precondition(panel.check(ordered: true, visible: false, onActiveSpace: true, now: 1.85, afterGrace: true) == .covered)
+        precondition(panel.check(ordered: true, visible: false, onActiveSpace: true, now: 2.6, afterGrace: true) == .fail)
+        precondition(panel.check(ordered: true, visible: true, onActiveSpace: true, now: 3, afterGrace: true) == .confirmed)
+        precondition(panel.check(ordered: false, visible: true, onActiveSpace: true, now: 4, afterGrace: false) == .fail)
         var recovery = PanelRecoveryBudget()
         precondition(recovery.take(now: 0))
         for i in 1...1000 {
@@ -400,15 +451,23 @@ struct StabilityChecks {
     }
 
     private static func scanStorm() {
+        var transient = BannerScanSchedule()
+        transient.request(retry: true, probe: false)
+        precondition(!transient.begin())
+        transient.complete(now: 1, succeeded: false)
+        precondition(transient.pending && transient.earliest == 1.35)
+        precondition(!transient.begin())
+        transient.complete(now: 2, succeeded: false)
+        precondition(!transient.pending && transient.earliest == 6)
         var schedule = BannerScanSchedule()
         for _ in 0..<100_000 { schedule.request(retry: true, probe: true) }
         precondition(schedule.pending && schedule.begin())
         schedule.complete(now: 1, succeeded: true)
         precondition(schedule.pending && schedule.earliest > 1.2 && schedule.begin())
         schedule.complete(now: 2, succeeded: false)
-        precondition(!schedule.pending && schedule.earliest == 4)
+        precondition(!schedule.pending && schedule.earliest == 2.35)
         schedule.request(retry: false, probe: false)
-        precondition(!schedule.begin() && !schedule.pending && schedule.earliest == 4)
+        precondition(!schedule.begin() && !schedule.pending && schedule.earliest == 2.35)
         schedule.complete(now: 4, succeeded: false)
         precondition(schedule.earliest == 8)
         schedule.complete(now: 8, succeeded: true)

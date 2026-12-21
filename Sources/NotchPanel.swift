@@ -11,6 +11,31 @@ struct PanelRecoveryBudget {
     }
 }
 
+/// An ordered window can be fully covered during a Spaces gesture. Replacing it
+/// in that state creates another covered window and can disable the media keys.
+struct PanelVisibility {
+    enum Action { case confirmed, wait, covered, replace, fail }
+    private var confirmed = false
+    private var coveredSince: TimeInterval?
+
+    mutating func check(ordered: Bool, visible: Bool, onActiveSpace: Bool,
+                        now: TimeInterval, afterGrace: Bool) -> Action {
+        guard ordered else { return .fail }
+        if visible {
+            confirmed = true
+            coveredSince = nil
+            return .confirmed
+        }
+        if !onActiveSpace { return .replace }
+        if coveredSince == nil { coveredSince = now }
+        if !afterGrace { return .wait }
+        // A held key can prolong the same presentation. Don't suppress
+        // system feedback indefinitely if subsequent checks keep failing.
+        if confirmed, let coveredSince, now - coveredSince < 1 { return .covered }
+        return .fail
+    }
+}
+
 @MainActor
 final class NotchPanel: NSObject {
     private static let appKitSpaces: NSWindow.CollectionBehavior = [
@@ -32,6 +57,7 @@ final class NotchPanel: NSObject {
     private var animation: Task<Void, Never>?
     private var visibilityCheck: Task<Void, Never>?
     private var recovery = PanelRecoveryBudget()
+    private var visibility = PanelVisibility()
     var topBandChanged: ((IslandTopBand?) -> Void)?
     var visibilityFailed: ((NotchPresentation) -> Void)?
     private var isLaunchingApplication = false
@@ -124,7 +150,10 @@ final class NotchPanel: NSObject {
         let isReturning = presentation == nil
         let changed = next != presentation
         let changedHUD = next.isMediaHUD != (presentation?.isMediaHUD == true)
-        if changedHUD { cancelVisibilityCheck() }
+        if changedHUD || isReturning || !window.isVisible || (changed && !next.isMediaHUD) {
+            cancelVisibilityCheck()
+            visibility = PanelVisibility()
+        }
         presentation = next
         if changed { trace("panel", "show \(next.diagnosticKind)") }
         let replacedContent = changed && updateContent(next)
@@ -146,11 +175,7 @@ final class NotchPanel: NSObject {
             transition(show: true)
             controls?.animateAppearance()
         }
-        if changedHUD || isReturning || !isDisplayed { verifyVisibility() }
-    }
-
-    private var isDisplayed: Bool {
-        window.isVisible && window.occlusionState.contains(.visible)
+        if changedHUD || isReturning || visibilityAction() != .confirmed { verifyVisibility() }
     }
 
     private func cancelVisibilityCheck() {
@@ -159,11 +184,23 @@ final class NotchPanel: NSObject {
     }
 
     private func reportVisibilityFailure() {
+        guard let failed = presentation else { return }
+        trace("panel", "visibility failed \(failed.diagnosticKind) \(windowState())")
+        presentation = nil
+        cancelVisibilityCheck()
         stopAnimation()
-        window.orderOut(nil)
-        topBandChanged?(nil)
-        visibilityChanged?(false)
-        if let presentation { visibilityFailed?(presentation) }
+        inbox?.cancelSwipe()
+        chrome.onClick = nil
+        finishHiding()
+        visibilityFailed?(failed)
+    }
+
+    private func visibilityAction(afterGrace: Bool = false) -> PanelVisibility.Action {
+        let visible = window.occlusionState.contains(.visible)
+        // Avoid a Space lookup on every volume repeat while the HUD is visible.
+        return visibility.check(ordered: window.isVisible, visible: visible,
+                                onActiveSpace: visible || window.isOnActiveSpace,
+                                now: ProcessInfo.processInfo.systemUptime, afterGrace: afterGrace)
     }
 
     private func verifyVisibility() {
@@ -172,10 +209,26 @@ final class NotchPanel: NSObject {
             defer { if !Task.isCancelled { self?.visibilityCheck = nil } }
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             guard !Task.isCancelled, let self, presentation != nil, !isDraggingFiles else { return }
-            if isDisplayed {
+            var action = visibilityAction()
+            if action == .wait {
+                trace("panel", "waiting for occlusion to clear \(windowState())")
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard !Task.isCancelled, presentation != nil, !isDraggingFiles else { return }
+                action = visibilityAction(afterGrace: true)
+            }
+            switch action {
+            case .confirmed:
                 trace("panel", "visible confirmed \(windowState())")
                 visibilityChanged?(true)
                 return
+            case .covered:
+                trace("panel", "previously visible panel temporarily covered \(windowState())")
+                return
+            case .fail, .wait:
+                reportVisibilityFailure()
+                return
+            case .replace:
+                break
             }
             guard recovery.take(now: ProcessInfo.processInfo.systemUptime) else {
                 trace("panel", "offscreen, recovery cooling down \(windowState())")
@@ -183,11 +236,13 @@ final class NotchPanel: NSObject {
                 return
             }
             trace("panel", "offscreen, replacing stale window \(windowState())")
+            visibility = PanelVisibility()
             recreateWindow()
             do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
             guard !Task.isCancelled, presentation != nil, !isDraggingFiles else { return }
-            trace("panel", "recovery result displayed=\(isDisplayed) \(windowState())")
-            if isDisplayed {
+            let displayed = visibilityAction(afterGrace: true) == .confirmed
+            trace("panel", "recovery result displayed=\(displayed) \(windowState())")
+            if displayed {
                 visibilityChanged?(true)
             } else {
                 reportVisibilityFailure()
@@ -464,7 +519,7 @@ final class NotchPanel: NSObject {
     private func finishShowing() {
         chrome.layoutSubtreeIfNeeded()
         trace("panel", "animation finished \(windowState()) contentArea=\(chrome.contentArea.frame) notchDepth=\(notchDepth)")
-        if !isDisplayed && presentation != nil { verifyVisibility() }
+        if presentation != nil && visibilityAction() != .confirmed { verifyVisibility() }
         content?.settle()
         outgoingContent?.removeFromSuperview()
         outgoingContent = nil
