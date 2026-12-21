@@ -158,23 +158,45 @@ enum DroppedFiles {
 
 /// A single destination covers the whole content view, including its padding and child controls.
 class FileDropView: NSView {
-    var receiveDrop: ((NSPasteboard) -> Bool)?
+    var receiveDrop: ((NSPasteboard) -> Bool)? {
+        didSet {
+            if receiveDrop == nil {
+                resetDrop()
+                unregisterDraggedTypes()
+            } else if oldValue == nil {
+                registerForDraggedTypes(DroppedFiles.types)
+            }
+        }
+    }
     var dragHover: ((Bool) -> Void)?
     private var sequence: Int?
     private var supported = false
     private var operation: NSDragOperation = []
     private var targeted = false
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        registerForDraggedTypes(DroppedFiles.types)
-    }
-
-    required init?(coder: NSCoder) { nil }
+    private var releaseCheck: Task<Void, Never>?
 
     private func updateTarget(_ active: Bool) {
         guard targeted != active else { return }
         targeted = active
+        releaseCheck?.cancel()
+        releaseCheck = nil
+        if active {
+            // A missing exit/end must not keep hover and HUD updates suspended.
+            // Only observe the button while a destination is active, never infer a drop.
+            releaseCheck = Task { [weak self] in
+                var released = false
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    guard let self, self.targeted, !Task.isCancelled else { return }
+                    let buttonUp = NSEvent.pressedMouseButtons & 1 == 0
+                    if released && buttonUp {
+                        self.resetDrop(reason: "missing end")
+                        return
+                    }
+                    released = buttonUp
+                }
+            }
+        }
         dragHover?(active)
     }
 
@@ -254,9 +276,15 @@ final class FileShelfReceiver {
     // promised file to be requested inside a real destination callback.
     func accept(_ pasteboard: NSPasteboard) -> Bool {
         guard deliver != nil else { return false }
+        let token = generation
         let urls = DroppedFiles.read(pasteboard)
         if !urls.isEmpty {
-            deliver?(urls)
+            // Snapshot the URLs while the pasteboard is valid, then return
+            // control to the source before opening or relaying out a window.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.deliver?(urls)
+            }
             return true
         }
         // Some apps only create the attachment after a successful drop.
@@ -271,7 +299,6 @@ final class FileShelfReceiver {
             trace("files", "temporary folder creation failed")
             return false
         }
-        let token = generation
         trace("files", "receiving promised files count=\(min(20, receivers.count))")
         for receiver in receivers.prefix(20) {
             receiver.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: queue) { [weak self] url, error in

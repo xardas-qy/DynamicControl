@@ -70,7 +70,10 @@ final class NotchPanel: NSObject {
     var inboxGestureEnded: (() -> Void)?
     var enableDownloads: (() -> Void)?
     var receiveDrop: ((NSPasteboard) -> Bool)? {
-        didSet { viewport.receiveDrop = receiveDrop }
+        didSet {
+            viewport.receiveDrop = receiveDrop
+            transferView?.acceptsDrops = receiveDrop != nil
+        }
     }
     var dragHover: ((Bool) -> Void)? {
         didSet { viewport.dragHover = dragHover }
@@ -87,6 +90,24 @@ final class NotchPanel: NSObject {
     var isHandlingInboxGesture: Bool { inbox?.isHandlingGesture == true }
     var containsPointer: Bool { window.isVisible && window.frame.contains(NSEvent.mouseLocation) }
     private var isDraggingFiles: Bool { transferView?.isDraggingFiles == true }
+
+    func pauseForFileDrag() {
+        guard presentation != nil else { return }
+        cancelVisibilityCheck()
+        if animation != nil {
+            repositionAfterFileDrag = true
+            stopAnimation()
+        }
+    }
+
+    func resumeAfterIncomingDrag(screenChanged: Bool) {
+        if screenChanged || repositionAfterFileDrag {
+            repositionAfterFileDrag = false
+            reposition()
+        }
+        updateControls()
+        verifyVisibility()
+    }
 
     func updateControls() {
         guard presentation == .controls, let controls else { return }
@@ -501,7 +522,6 @@ final class NotchPanel: NSObject {
                                 opacityFrom: Float = 1, opacityTo: Float = 1) {
         guard notchDepth > 0 else { topBandChanged?(nil); return }
         let band = IslandTopBand(frame: IslandSilhouette.menuBarFrame(anchor: anchor, canvas: canvas, notchDepth: notchDepth),
-                                 panelFrame: IslandSilhouette.panelFrame(anchor: anchor, canvas: canvas),
                                  path: IslandSilhouette.menuBarPath(path, canvas: canvas),
                                  frames: frames.map { IslandSilhouette.menuBarPath($0, canvas: canvas) },
                                  duration: duration, opacityFrom: opacityFrom, opacityTo: opacityTo)
@@ -630,18 +650,14 @@ final class NotchPanel: NSObject {
             verticalInset = 12
         case .transfers(let state):
             let transfers = TransferView()
+            transfers.acceptsDrops = receiveDrop != nil
             transfers.close = { [weak self] in self?.dismiss?() }
             transfers.enableDownloads = { [weak self] in self?.enableDownloads?() }
             transfers.clearFiles = { [weak self] in self?.clearFiles?() }
             transfers.dragChanged = { [weak self] dragging in
                 guard let self else { return }
                 if dragging {
-                    self.cancelVisibilityCheck()
-                    if self.animation != nil {
-                        // Keep the source window stationary until AppKit finishes the drag.
-                        self.repositionAfterFileDrag = true
-                        self.stopAnimation()
-                    }
+                    self.pauseForFileDrag()
                     self.fileDragChanged?(true)
                 } else {
                     // Finish the AppKit dragging callback before changing or removing the source view.
@@ -1212,7 +1228,16 @@ private final class TransferView: NSView {
         airDrop.isHidden = state.files.isEmpty
         clear.isHidden = state.files.isEmpty
         selectAll.isHidden = state.files.count < 2
-        fileLabel.stringValue = state.files.isEmpty ? "Перетащи сюда файлы" : "Файлов — \(state.files.count)"
+        updateFileLabel()
+    }
+
+    var acceptsDrops = true {
+        didSet { updateFileLabel() }
+    }
+
+    private func updateFileLabel() {
+        let empty = acceptsDrops ? "Перетащи сюда файлы" : "Добавь файлы через меню"
+        fileLabel.stringValue = state.files.isEmpty ? empty : "Файлов — \(state.files.count)"
     }
 
     private func addDownloadRow(_ row: NSView) {

@@ -10,18 +10,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var artwork: NSImage?
     private var artworkTint: NSColor?
     private var hoverTask: Task<Void, Never>?
-    private var overNotch = false
+    private var interaction = NotchInteraction()
+    private var needsNotchReposition = false
     private var overPanel = false
     private let shelfReceiver = FileShelfReceiver()
     private var filePicker: NSOpenPanel?
-    private enum DropTarget { case notch, panel }
-    private var dropTargets: Set<DropTarget> = []
     private var shelfVisibleUntil: TimeInterval = 0
     private let notifications = NotificationModule()
     private let defaults = UserDefaults.standard
     private let mediaPreference = "ReplaceSystemMediaHUD"
     private let keyboardLayoutPreference = "QuickFnLayout"
     private let downloadsPreference = "WatchDownloadsFolder"
+    private let fileDropsPreference = "AcceptFileDrops"
+    private var fileDropsItem: NSMenuItem?
+    private var dropHandler: ((NSPasteboard) -> Bool)? {
+        guard defaults.bool(forKey: fileDropsPreference) else { return nil }
+        return { [weak self] in self?.shelfReceiver.accept($0) ?? false }
+    }
     private var downloadWatcher: DownloadWatcher?
     private var downloadGeneration = 0
     private lazy var appearance = PanelAppearance(defaults: defaults)
@@ -58,7 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DiagnosticLog.shared.start()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?"
         trace("app", "start version=\(version) pid=\(ProcessInfo.processInfo.processIdentifier) \(ProcessInfo.processInfo.operatingSystemVersionString)")
-        defaults.register(defaults: [mediaPreference: defaults.bool(forKey: "ShowReadOnlyMediaIndicators")])
+        defaults.register(defaults: [mediaPreference: defaults.bool(forKey: "ShowReadOnlyMediaIndicators"),
+                                     fileDropsPreference: true])
         // A timeout on the application element alone does not apply to its children.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.08)
         activity.levelDuration = appearance.duration.seconds
@@ -84,11 +90,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let notch = InteractiveNotch()
         notch.openInbox = { [weak self] in self?.openInbox() }
         shelfReceiver.deliver = { [weak self] in self?.stageFiles($0) }
-        notch.receiveDrop = { [weak self] in self?.shelfReceiver.accept($0) ?? false }
+        notch.receiveDrop = dropHandler
         notch.dragHover = { [weak self] in self?.incomingDrag($0, target: .notch) }
         interactiveNotch = notch
         notch.hoverChanged = { [weak self] inside in
-            self?.overNotch = inside
+            self?.interaction.hover(inside, buttonDown: NSEvent.pressedMouseButtons & 1 != 0)
             self?.scheduleHover()
         }
         playback.changed = { [weak self] in self?.updatePlayback() }
@@ -169,6 +175,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard runningServices else { return }
         media.screenChanged()
         notifications.updateScreenBounds()
+        if interaction.receiving {
+            needsNotchReposition = true
+            return
+        }
         interactiveNotch?.reposition()
         panel?.reposition()
     }
@@ -206,9 +216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             interactiveNotch?.setPanelVisible(false)
             panel?.close()
             panel = nil
-            overNotch = false
+            interaction = NotchInteraction()
             overPanel = false
-            dropTargets.removeAll()
+            needsNotchReposition = false
             shelfVisibleUntil = 0
             hoverTask?.cancel()
             swipeDiagnostic?.cancel()
@@ -263,6 +273,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             guard self.runningServices else { return }
             trace("screen", "active Space changed")
+            if self.interaction.receiving {
+                self.needsNotchReposition = true
+                return
+            }
             self.panel?.activeSpaceChanged()
             self.interactiveNotch?.activeSpaceChanged()
             guard self.expiry != nil else { return }
@@ -305,45 +319,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             artwork = data.flatMap(NSImage.init(data:))
             artworkTint = .coverTint(data)
         }
-        panel?.updateControls()
+        if !interaction.receiving { panel?.updateControls() }
     }
 
-    private func incomingDrag(_ inside: Bool, target: DropTarget) {
-        if inside {
-            dropTargets.insert(target)
-        } else {
-            dropTargets.remove(target)
-            if dropTargets.isEmpty, runningServices {
-                interactiveNotch?.refreshHoverLocation()
-                overPanel = panel?.containsPointer == true
-            }
+    private func incomingDrag(_ inside: Bool, target: NotchInteraction.Target) {
+        hoverTask?.cancel()
+        let wasReceiving = interaction.receiving
+        interaction.drag(inside, target: target)
+        guard runningServices else { return }
+        if interaction.receiving {
+            if !wasReceiving { panel?.pauseForFileDrag() }
+            return
         }
-        scheduleHover()
+        // Never order, resize or replace a destination from an AppKit drag callback.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.runningServices, !self.interaction.receiving else { return }
+            if self.needsNotchReposition { self.interactiveNotch?.reposition() }
+            self.panel?.resumeAfterIncomingDrag(screenChanged: self.needsNotchReposition)
+            self.needsNotchReposition = false
+            self.interactiveNotch?.refreshHoverLocation()
+            self.overPanel = self.panel?.containsPointer == true
+            self.refreshPanel()
+            self.scheduleHover()
+        }
     }
 
     private func scheduleHover() {
         hoverTask?.cancel()
-        guard runningServices, !activity.isDraggingFiles else { return }
-        if !dropTargets.isEmpty {
-            hoverTask = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-                guard let self, !dropTargets.isEmpty, runningServices else { return }
-                activity.previewFileDrop()
-                refreshPanel()
-            }
-        } else if overNotch && !activity.hasOpenPanel {
+        guard runningServices, !activity.isDraggingFiles, !interaction.receiving else { return }
+        if interaction.canOpenHover && !activity.hasOpenPanel {
             hoverTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(520))
-                guard !Task.isCancelled, let self, overNotch, !activity.hasOpenPanel else { return }
+                guard !Task.isCancelled, let self, interaction.canOpenHover,
+                      NSEvent.pressedMouseButtons & 1 == 0, !activity.hasOpenPanel else { return }
                 activity.beginHover(playing: playback.track?.playing == true)
                 if activity.transfers.files.isEmpty { playback.refresh() }
                 refreshPanel()
             }
-        } else if activity.isHoverOpen && !overNotch && !overPanel {
+        } else if activity.isHoverOpen && !interaction.overNotch && !overPanel {
             let delay = max(0.35, shelfVisibleUntil - ProcessInfo.processInfo.systemUptime)
             hoverTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(delay))
-                guard !Task.isCancelled, let self, activity.isHoverOpen, !overNotch, !overPanel,
+                guard !Task.isCancelled, let self, activity.isHoverOpen, !interaction.overNotch, !overPanel,
                       panel?.isScrubbing != true, panel?.isHandlingInboxGesture != true,
                       !activity.isDraggingFiles else { return }
                 activity.endHover()
@@ -371,7 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshPanel() {
-        guard runningServices, !activity.isDraggingFiles else { return }
+        guard runningServices, !activity.isDraggingFiles, !interaction.receiving else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let (presentation, expires) = activity.presentation(now: now)
         if let presentation {
@@ -398,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.refreshPanel()
                 }
                 panel.enableDownloads = { [weak self] in self?.startDownloads() }
-                panel.receiveDrop = { [weak self] in self?.shelfReceiver.accept($0) ?? false }
+                panel.receiveDrop = dropHandler
                 panel.dragHover = { [weak self] in self?.incomingDrag($0, target: .panel) }
                 panel.fileDragChanged = { [weak self, weak panel] dragging in
                     guard let self, self.runningServices, self.panel === panel else { return }
@@ -491,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addItem("Музыка", action: #selector(openControls), to: menu)
         addItem("Файлы и загрузки", action: #selector(openTransfers), to: menu)
         addItem("Добавить файлы в чёлку…", action: #selector(chooseFiles), to: menu)
+        fileDropsItem = addItem("Принимать файлы перетаскиванием", action: #selector(toggleFileDrops), to: menu)
         downloadsItem = addItem("Отслеживать загрузки", action: #selector(toggleDownloads), to: menu)
         addItem("Уведомления", action: #selector(openInbox), to: menu)
         addItem("Показать тестовое уведомление", action: #selector(showPreview), to: menu)
@@ -582,6 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         volumeNumberItem?.state = appearance.showVolumeNumber ? .on : .off
         brightnessNumberItem?.state = appearance.showBrightnessNumber ? .on : .off
         downloadsItem?.state = downloadWatcher == nil ? .off : .on
+        fileDropsItem?.state = defaults.bool(forKey: fileDropsPreference) ? .on : .off
         for item in durationMenu?.items ?? [] {
             item.state = (item.representedObject as? String) == appearance.duration.rawValue ? .on : .off
         }
@@ -700,6 +719,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scheduleHover()
     }
 
+    @objc private func toggleFileDrops() {
+        let enabled = !defaults.bool(forKey: fileDropsPreference)
+        defaults.set(enabled, forKey: fileDropsPreference)
+        interactiveNotch?.receiveDrop = dropHandler
+        panel?.receiveDrop = dropHandler
+        trace("files", "drop destinations enabled=\(enabled)")
+    }
+
     @objc private func toggleDownloads() {
         trace("ui", "toggle downloads")
         if downloadWatcher == nil {
@@ -764,6 +791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openInbox() {
+        guard !interaction.receiving else { return }
         trace("ui", "open inbox")
         hoverTask?.cancel()
         activity.openInbox()

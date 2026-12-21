@@ -1,19 +1,28 @@
 import AppKit
 import QuartzCore
 
-struct NotchDropArea {
-    private(set) var frame: CGRect?
+struct NotchInteraction {
+    enum Target { case notch, panel }
+    private var targets: Set<Target> = []
+    private var suppressHover = false
+    private(set) var overNotch = false
+    var receiving: Bool { !targets.isEmpty }
+    var canOpenHover: Bool { overNotch && !receiving && !suppressHover }
 
-    // The animation overshoots, then settles. Don't shrink the destination
-    // underneath the pointer until the drag has actually left or ended.
-    mutating func update(notch: CGRect, expanded: CGRect?, dragging: Bool) -> CGRect {
-        guard dragging, let expanded else {
-            frame = nil
-            return notch
+    mutating func hover(_ inside: Bool, buttonDown: Bool) {
+        overNotch = inside
+        // A drag can generate tracking events even when the OS no longer
+        // delivers draggingEntered. Only a fresh hover may open the inbox.
+        suppressHover = inside && (buttonDown || receiving || suppressHover)
+    }
+
+    mutating func drag(_ inside: Bool, target: Target) {
+        if inside {
+            targets.insert(target)
+            if target == .notch || overNotch { suppressHover = true }
+        } else {
+            targets.remove(target)
         }
-        let next = (frame ?? notch).union(expanded)
-        frame = next
-        return next
     }
 }
 
@@ -31,8 +40,6 @@ final class InteractiveNotch {
     private var draggingFiles = false
     private var notchSize = CGSize.zero
     private var notchFrame: CGRect?
-    private var expandedFrame: CGRect?
-    private var dropArea = NotchDropArea()
     private var hoverFrame: CGRect?
     private var bandActive = false
 
@@ -53,10 +60,10 @@ final class InteractiveNotch {
         dropView.dragHover = { [weak self] inside in
             guard let self else { return }
             draggingFiles = inside
-            updateDropArea()
             dragHover?(inside)
             updateHighlight()
         }
+        target.autoresizingMask = [.width, .height]
         target.frame = dropView.bounds
         dropView.addSubview(target)
         hitPanel.contentView = dropView
@@ -97,7 +104,10 @@ final class InteractiveNotch {
         hoverFrame = frame
         if !bandActive { highlightPanel.setFrame(frame, display: false) }
         notchFrame = hit
-        updateDropArea()
+        // The drag destination must never follow the animated shelf. Changing
+        // its frame or level mid-drag can cause repeated AppKit exits/reentries.
+        if hitPanel.frame != hit { hitPanel.setFrame(hit, display: false) }
+        target.frame = dropView.bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if !bandActive { gradient.position = CGPoint(x: frame.width / 2, y: hit.height) }
@@ -136,7 +146,6 @@ final class InteractiveNotch {
     func setPanelVisible(_ visible: Bool) {
         guard panelVisible != visible else { return }
         panelVisible = visible
-        if visible, dropArea.frame != nil { hitPanel.orderFrontRegardless() }
         updateHighlight()
     }
 
@@ -144,22 +153,7 @@ final class InteractiveNotch {
         setHovering(hitPanel.isVisible && notchFrame?.contains(NSEvent.mouseLocation) == true, immediate: true)
     }
 
-    private func updateDropArea() {
-        guard let notchFrame else { return }
-        let frame = dropArea.update(notch: notchFrame, expanded: expandedFrame, dragging: draggingFiles)
-        // Keep the original AppKit drag destination over both halves while
-        // the shelf opens. Only the physical notch should respond to clicks.
-        let level: NSWindow.Level = dropArea.frame == nil ? NotchHoverWindow.normalLevel : .screenSaver
-        let changedLevel = hitPanel.level != level
-        if changedLevel { hitPanel.level = level }
-        if hitPanel.frame != frame { hitPanel.setFrame(frame, display: false) }
-        target.frame = notchFrame.offsetBy(dx: -frame.minX, dy: -frame.minY)
-        if changedLevel, hitPanel.isVisible, dropArea.frame != nil { hitPanel.orderFrontRegardless() }
-    }
-
     func setExpandedBand(_ band: IslandTopBand?) {
-        expandedFrame = band.map { $0.frame.union($0.panelFrame) }
-        updateDropArea()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         expansion.removeAllAnimations()
@@ -209,7 +203,8 @@ final class InteractiveNotch {
         let changed = inside != hovering
         hovering = inside
         updateHighlight(immediate: immediate)
-        if changed { trace("notch", "hover=\(inside)"); hoverChanged?(inside) }
+        if changed { trace("notch", "hover=\(inside)") }
+        if changed || immediate { hoverChanged?(inside) }
     }
 
     private func updateHighlight(immediate: Bool = false) {
@@ -268,10 +263,9 @@ private final class NotchHitButton: NSButton {
 }
 
 private final class NotchHoverWindow: NSPanel {
-    static let normalLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        level = Self.normalLevel
+        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .stationary, .ignoresCycle]
         backgroundColor = .clear
         isOpaque = false

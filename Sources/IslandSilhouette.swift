@@ -90,7 +90,6 @@ enum IslandSilhouette {
 
 struct IslandTopBand {
     let frame: CGRect
-    let panelFrame: CGRect
     let path: CGPath
     let frames: [CGPath]
     let duration: TimeInterval

@@ -34,7 +34,7 @@ struct StabilityChecks {
         hudReplacementInput()
         keyboardLayoutSwitching()
         islandGeometry()
-        notchDropArea()
+        notchDragInteraction()
         islandContentLayout()
         panelRecoveryBudget()
         fileTransfers()
@@ -109,21 +109,33 @@ struct StabilityChecks {
         print("AppKit lays out all content below the notch, including after resizing and screen changes")
     }
 
-    private static func notchDropArea() {
-        let notch = CGRect(x: 562, y: 798, width: 156, height: 34)
-        let opening = CGRect(x: 454, y: 648, width: 371, height: 184)
-        let settled = CGRect(x: 465, y: 657, width: 350, height: 175)
-        var area = NotchDropArea()
-        precondition(area.update(notch: notch, expanded: opening, dragging: false) == notch)
-        precondition(area.update(notch: notch, expanded: nil, dragging: true) == notch)
-        precondition(area.update(notch: notch, expanded: opening, dragging: true) == opening)
-        let held = area.update(notch: notch, expanded: settled, dragging: true)
-        precondition(held.contains(CGPoint(x: 460, y: 814)) && held.contains(CGPoint(x: 810, y: 680)))
-        precondition(held.contains(notch) && held.contains(settled))
-        precondition(area.update(notch: notch, expanded: settled, dragging: false) == notch && area.frame == nil)
-        precondition(area.update(notch: notch, expanded: settled, dragging: true) == settled)
-        precondition(area.update(notch: notch, expanded: nil, dragging: true) == notch)
-        print("One drop area covers the expanded menu bar and shelf throughout the gesture")
+    private static func notchDragInteraction() {
+        var state = NotchInteraction()
+        state.hover(true, buttonDown: false)
+        precondition(state.canOpenHover)
+        for _ in 0..<3 {
+            state.drag(true, target: .notch)
+            precondition(state.receiving && !state.canOpenHover)
+            state.drag(false, target: .notch)
+            state.hover(true, buttonDown: false)
+            precondition(!state.receiving && !state.canOpenHover)
+        }
+        state.hover(false, buttonDown: false)
+        state.hover(true, buttonDown: true)
+        state.hover(true, buttonDown: false)
+        precondition(!state.canOpenHover)
+        state.hover(false, buttonDown: false)
+        state.drag(true, target: .notch)
+        state.drag(true, target: .panel)
+        state.drag(false, target: .notch)
+        precondition(state.receiving)
+        state.drag(false, target: .panel)
+        state.hover(true, buttonDown: false)
+        precondition(!state.receiving && !state.canOpenHover)
+        state.hover(false, buttonDown: false)
+        state.hover(true, buttonDown: false)
+        precondition(state.canOpenHover)
+        print("Drag exits, late tracking and held mouse buttons cannot open the inbox")
     }
 
     private static func islandGeometry() {
@@ -540,10 +552,6 @@ struct StabilityChecks {
     private static func fileShelfDrag() {
         let files = (0..<8).map { URL(fileURLWithPath: "/tmp/DisplayControl-shelf-\($0).txt") }
         var activity = NotchActivity()
-        activity.beginHover(playing: true)
-        activity.previewFileDrop()
-        precondition(activity.presentation(now: 0).0 == .transfers(activity.transfers))
-        activity.endHover()
         precondition(activity.presentation(now: 0).0 == nil)
         activity.stageFiles(files + [files[0], URL(string: "https://example.com")!])
         precondition(activity.transfers.files == files.map(\.standardizedFileURL))
@@ -780,8 +788,13 @@ extension StabilityChecks {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         var activity = NotchActivity()
+        var deliveries = 0
+        func drainCallbacks() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
         let receiver = FileShelfReceiver()
         receiver.deliver = { urls in
+            deliveries += 1
             activity.stageFiles(urls)
             activity.showStagedFiles()
         }
@@ -797,6 +810,10 @@ extension StabilityChecks {
         precondition(notch.draggingEntered(drag) == .copy)
         precondition(notch.draggingUpdated(drag) == .copy && notch.prepareForDragOperation(drag))
         precondition(notch.performDragOperation(drag))
+        precondition(deliveries == 0 && !activity.hasOpenPanel)
+        board.clearContents()
+        drainCallbacks()
+        precondition(deliveries == 1)
         precondition(activity.transfers.files == files.map(\.standardizedFileURL))
         activity.endHover()
         activity.beginHover(playing: true)
@@ -809,12 +826,35 @@ extension StabilityChecks {
         precondition(board.writeObjects(exported))
         precondition(DroppedFiles.read(board) == activity.transfers.files)
         print("Native URL drop, hover and drag-out round trip passed")
+        var hoverChanges: [Bool] = []
+        notch.dragHover = { hoverChanges.append($0) }
+        drag.draggingSequenceNumber = 46
+        drag.draggingSourceOperationMask = .every
+        for _ in 0..<3 {
+            precondition(notch.draggingEntered(drag) == .copy)
+            notch.draggingExited(drag)
+        }
+        precondition(hoverChanges == [true, false, true, false, true, false])
+        precondition(!notch.performDragOperation(drag))
+        for target in [notch, panel] {
+            precondition(target.draggingEntered(drag) == .copy)
+            target.receiveDrop = nil
+            precondition(target.registeredDraggedTypes.isEmpty && !target.performDragOperation(drag))
+            target.receiveDrop = receiver.accept
+            precondition(target.registeredDraggedTypes.contains(.fileURL))
+        }
+        drainCallbacks()
+        precondition(deliveries == 1)
+        print("Repeated exits and disabling both destinations leave no pending drop")
         drag.draggingSequenceNumber = 2
         drag.draggingSourceOperationMask = .every
         precondition(notch.draggingEntered(drag) == .copy)
         drag.draggingSourceOperationMask = []
         precondition(notch.prepareForDragOperation(drag) && notch.performDragOperation(drag))
         precondition(!notch.performDragOperation(drag))
+        receiver.reset()
+        drainCallbacks()
+        precondition(deliveries == 1)
         drag.draggingSequenceNumber = 3
         drag.draggingSourceOperationMask = .every
         precondition(notch.draggingEntered(drag) == .copy)
@@ -830,12 +870,16 @@ extension StabilityChecks {
         drag.draggingSourceOperationMask = .move
         precondition(panel.draggingUpdated(drag).isEmpty)
         precondition(!panel.prepareForDragOperation(drag) && !panel.performDragOperation(drag))
-        print("Cleared release mask, cancellations, stale callbacks and operation changes passed")
+        drainCallbacks()
+        precondition(deliveries == 1)
+        print("Deferred delivery, reset, cancellations, stale callbacks and operation changes passed")
         board.clearContents()
         precondition(board.setPropertyList(["/tmp/legacy file.txt"], forType: DroppedFiles.filenames))
         drag.draggingSourceOperationMask = .generic
         precondition(panel.draggingEntered(drag) == .generic && panel.performDragOperation(drag))
-        precondition(activity.transfers.files.first?.lastPathComponent == "legacy file.txt")
+        precondition(deliveries == 1)
+        drainCallbacks()
+        precondition(deliveries == 2 && activity.transfers.files.first?.lastPathComponent == "legacy file.txt")
         drag.draggingSourceOperationMask = .move
         precondition(panel.draggingEntered(drag).isEmpty && !panel.performDragOperation(drag))
         board.clearContents()
