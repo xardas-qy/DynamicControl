@@ -122,10 +122,16 @@ struct NotchActivity {
 
     mutating func clearFiles() { transfers.files = [] }
 
-    mutating func showStagedFiles() {
-        guard !transfers.files.isEmpty, openPanel != .transfers else { return }
-        dismiss()
+    mutating func previewFileDrop() {
+        guard !isDraggingFiles, openPanel == nil || isHoverOpen else { return }
         openPanel = .hoverTransfers
+    }
+
+    mutating func showStagedFiles() {
+        guard !transfers.files.isEmpty else { return }
+        let pinned = openPanel == .transfers
+        dismiss()
+        openPanel = pinned ? .transfers : .hoverTransfers
     }
 
     mutating func beginFileDrag() { isDraggingFiles = !transfers.files.isEmpty }

@@ -69,7 +69,12 @@ final class NotchPanel: NSObject {
     var hoverChanged: ((Bool) -> Void)?
     var inboxGestureEnded: (() -> Void)?
     var enableDownloads: (() -> Void)?
-    var filesDropped: (([URL]) -> Void)?
+    var receiveDrop: ((NSPasteboard) -> Bool)? {
+        didSet { viewport.receiveDrop = receiveDrop }
+    }
+    var dragHover: ((Bool) -> Void)? {
+        didSet { viewport.dragHover = dragHover }
+    }
     var clearFiles: (() -> Void)?
     var fileDragChanged: ((Bool) -> Void)?
     private var repositionAfterFileDrag = false
@@ -526,6 +531,7 @@ final class NotchPanel: NSObject {
     }
 
     private func finishHiding() {
+        viewport.resetDrop()
         window.orderOut(nil)
         topBandChanged?(nil)
         content?.removeFromSuperview()
@@ -625,7 +631,6 @@ final class NotchPanel: NSObject {
             let transfers = TransferView()
             transfers.close = { [weak self] in self?.dismiss?() }
             transfers.enableDownloads = { [weak self] in self?.enableDownloads?() }
-            transfers.filesDropped = { [weak self] in self?.filesDropped?($0) }
             transfers.clearFiles = { [weak self] in self?.clearFiles?() }
             transfers.dragChanged = { [weak self] dragging in
                 guard let self else { return }
@@ -827,7 +832,7 @@ struct InboxSwipe {
     }
 }
 
-private final class HoverViewport: NSView {
+final class HoverViewport: FileDropView {
     var hover: ((Bool) -> Void)?
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1121,7 +1126,6 @@ private final class LevelBar: NSView {
 private final class TransferView: NSView {
     var close: (() -> Void)?
     var enableDownloads: (() -> Void)?
-    var filesDropped: (([URL]) -> Void)?
     var clearFiles: (() -> Void)?
     var dragChanged: ((Bool) -> Void)?
     private let shelf = FileShelfView()
@@ -1139,7 +1143,6 @@ private final class TransferView: NSView {
     init() {
         super.init(frame: .zero)
         appearance = NSAppearance(named: .darkAqua)
-        registerForDraggedTypes([.fileURL])
         let title = label("Файлы", size: 15, weight: .semibold)
         let folder = OverlayButton(image: symbol("folder", size: 12), target: self, action: #selector(openDownloads))
         let done = OverlayButton(image: symbol("xmark", size: 11), target: self, action: #selector(closePanel))
@@ -1159,7 +1162,6 @@ private final class TransferView: NSView {
         downloads.spacing = 0
         shelf.isHidden = true
         shelf.dragChanged = { [weak self] in self?.dragChanged?($0) }
-        shelf.filesDropped = { [weak self] in self?.filesDropped?($0) }
         shelfHeight.isActive = true
         selectAll.toolTip = "Выделить все файлы для перетаскивания"
         clear.toolTip = "Убрать все файлы из чёлки"
@@ -1218,17 +1220,6 @@ private final class TransferView: NSView {
         row.widthAnchor.constraint(equalTo: downloads.widthAnchor).isActive = true
     }
 
-    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        DroppedFiles.canRead(sender) ? .copy : []
-    }
-
-    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        let files = DroppedFiles.read(sender)
-        guard !files.isEmpty else { return false }
-        filesDropped?(files)
-        return true
-    }
-
     @objc private func closePanel() { close?() }
     @objc private func startMonitoring() { enableDownloads?() }
     @objc private func selectAllFiles() { shelf.selectAllFiles() }
@@ -1254,7 +1245,6 @@ final class FileShelfView: NSScrollView, NSTableViewDataSource, NSTableViewDeleg
     private var files: [URL] = []
     private(set) var isDraggingFiles = false
     var dragChanged: ((Bool) -> Void)?
-    var filesDropped: (([URL]) -> Void)?
 
     var visibleHeight: CGFloat { CGFloat(min(files.count, Self.maxVisibleRows)) * Self.rowPitch }
 
@@ -1276,6 +1266,7 @@ final class FileShelfView: NSScrollView, NSTableViewDataSource, NSTableViewDeleg
         table.backgroundColor = .clear
         table.rowHeight = Self.rowHeight
         table.intercellSpacing = CGSize(width: 0, height: Self.rowPitch - Self.rowHeight)
+        table.verticalMotionCanBeginDrag = true
         table.allowsMultipleSelection = true
         table.allowsEmptySelection = true
         table.allowsColumnSelection = false
@@ -1286,7 +1277,6 @@ final class FileShelfView: NSScrollView, NSTableViewDataSource, NSTableViewDeleg
         table.delegate = self
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         table.setDraggingSourceOperationMask([], forLocal: true)
-        table.registerForDraggedTypes([.fileURL])
         table.setAccessibilityLabel("Файлы в чёлке")
         table.toolTip = "Перетащи файл в другое приложение. Command или Shift — выделение нескольких файлов."
         documentView = table
@@ -1339,21 +1329,6 @@ final class FileShelfView: NSScrollView, NSTableViewDataSource, NSTableViewDeleg
         isDraggingFiles = false
         trace("files", "drag ended operation=\(operation.rawValue)")
         dragChanged?(false)
-    }
-
-    func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo,
-                   proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
-        guard DroppedFiles.canRead(info) else { return [] }
-        tableView.setDropRow(-1, dropOperation: .on)
-        return .copy
-    }
-
-    func tableView(_ tableView: NSTableView, acceptDrop info: any NSDraggingInfo,
-                   row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
-        let urls = DroppedFiles.read(info)
-        guard !urls.isEmpty else { return false }
-        filesDropped?(urls)
-        return true
     }
 }
 

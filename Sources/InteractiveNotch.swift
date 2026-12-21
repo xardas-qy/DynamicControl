@@ -4,6 +4,7 @@ import QuartzCore
 @MainActor
 final class InteractiveNotch {
     private let target = NotchHitButton()
+    private let dropView = FileDropView(frame: .zero)
     private let highlight = NSView()
     private let gradient = CAGradientLayer()
     private let expansion = CAShapeLayer()
@@ -18,7 +19,10 @@ final class InteractiveNotch {
 
     var hoverChanged: ((Bool) -> Void)?
     var openInbox: (() -> Void)?
-    var filesDropped: (([URL]) -> Void)?
+    var receiveDrop: ((NSPasteboard) -> Bool)? {
+        didSet { dropView.receiveDrop = receiveDrop }
+    }
+    var dragHover: ((Bool) -> Void)?
 
     init() {
         target.isBordered = false
@@ -27,13 +31,15 @@ final class InteractiveNotch {
         target.target = self
         target.action = #selector(openNotifications)
         target.hoverChanged = { [weak self] inside in self?.setHovering(inside) }
-        target.registerForDraggedTypes([.fileURL])
-        target.dragHover = { [weak self] inside in
+        dropView.dragHover = { [weak self] inside in
             self?.draggingFiles = inside
+            self?.dragHover?(inside)
             self?.updateHighlight()
         }
-        target.filesDropped = { [weak self] files in self?.filesDropped?(files) }
-        hitPanel.contentView = target
+        target.frame = dropView.bounds
+        target.autoresizingMask = [.width, .height]
+        dropView.addSubview(target)
+        hitPanel.contentView = dropView
         // Keep the hit surface inside the notch even while the two blue edges expand beyond it.
         hitPanel.backgroundColor = NSColor.black.withAlphaComponent(0.01)
         highlightPanel.ignoresMouseEvents = true
@@ -97,7 +103,7 @@ final class InteractiveNotch {
 
     func close() {
         trace("notch", "close")
-        draggingFiles = false
+        dropView.resetDrop()
         setExpandedBand(nil)
         hitPanel.orderOut(nil)
         highlightPanel.orderOut(nil)
@@ -207,8 +213,6 @@ final class InteractiveNotch {
 
 private final class NotchHitButton: NSButton {
     var hoverChanged: ((Bool) -> Void)?
-    var dragHover: ((Bool) -> Void)?
-    var filesDropped: (([URL]) -> Void)?
     private var hoverArea: NSTrackingArea?
 
     override func updateTrackingAreas() {
@@ -224,22 +228,6 @@ private final class NotchHitButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hoverChanged?(true) }
     override func mouseExited(with event: NSEvent) { hoverChanged?(false) }
     override func draw(_ dirtyRect: NSRect) {}
-
-    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let valid = DroppedFiles.canRead(sender)
-        dragHover?(valid)
-        return valid ? .copy : []
-    }
-
-    override func draggingExited(_ sender: (any NSDraggingInfo)?) { dragHover?(false) }
-
-    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        dragHover?(false)
-        let files = DroppedFiles.read(sender)
-        guard !files.isEmpty else { return false }
-        filesDropped?(files)
-        return true
-    }
 }
 
 private final class NotchHoverWindow: NSPanel {

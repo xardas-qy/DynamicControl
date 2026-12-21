@@ -6,6 +6,7 @@ import IOKit.pwr_mgt
 @main
 struct StabilityChecks {
     static func main() {
+        if CommandLine.arguments.contains("--file-drops") { checkFileDrops(); return }
         if CommandLine.arguments.contains("--display-awake") {
             checkSystemAssertion()
             return
@@ -521,6 +522,11 @@ struct StabilityChecks {
     private static func fileShelfDrag() {
         let files = (0..<8).map { URL(fileURLWithPath: "/tmp/DisplayControl-shelf-\($0).txt") }
         var activity = NotchActivity()
+        activity.beginHover(playing: true)
+        activity.previewFileDrop()
+        precondition(activity.presentation(now: 0).0 == .transfers(activity.transfers))
+        activity.endHover()
+        precondition(activity.presentation(now: 0).0 == nil)
         activity.stageFiles(files + [files[0], URL(string: "https://example.com")!])
         precondition(activity.transfers.files == files.map(\.standardizedFileURL))
         activity.beginHover(playing: true)
@@ -536,6 +542,7 @@ struct StabilityChecks {
         activity.showStagedFiles()
         precondition(activity.isHoverOpen && activity.presentation(now: 5).0 == .transfers(activity.transfers))
         activity.openTransfers()
+        activity.receive(.level(level), now: 5)
         activity.showStagedFiles()
         precondition(!activity.isHoverOpen && activity.presentation(now: 5).0 == .transfers(activity.transfers))
 
@@ -713,5 +720,100 @@ struct StabilityChecks {
         activity.removeNotice(notices[2].id)
         precondition(activity.presentation(now: 11_004).0 == .inbox([notices[1]]))
         print("Low battery, media expiry and complete session history verified")
+    }
+}
+
+@MainActor
+private final class ShelfDragInfo: NSObject, NSDraggingInfo {
+    let draggingPasteboard: NSPasteboard
+    init(_ board: NSPasteboard) { draggingPasteboard = board }
+    var draggingSourceOperationMask: NSDragOperation = .copy
+    var draggingSource: Any?
+    var draggingDestinationWindow: NSWindow? { nil }
+    var draggingLocation: NSPoint { .zero }
+    var draggedImageLocation: NSPoint { .zero }
+    nonisolated var draggedImage: NSImage? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    var draggingFormation: NSDraggingFormation = .none
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 0
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?,
+                                classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+                                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+}
+
+private final class ShelfPromise: NSObject, NSFilePromiseProviderDelegate {
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType type: String) -> String { "attachment.txt" }
+    nonisolated func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL,
+                                         completionHandler: @escaping ((any Error)?) -> Void) {
+        do {
+            try Data("attachment".utf8).write(to: url)
+            completionHandler(nil)
+        } catch { completionHandler(error) }
+    }
+}
+
+extension StabilityChecks {
+    @MainActor
+    static func checkFileDrops() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var activity = NotchActivity()
+        let receiver = FileShelfReceiver()
+        receiver.deliver = { urls in
+            activity.stageFiles(urls)
+            activity.showStagedFiles()
+        }
+        let drag = ShelfDragInfo(board)
+        let notch = FileDropView(frame: .zero)
+        let panel = HoverViewport(frame: .zero)
+        for target in [notch, panel] {
+            target.receiveDrop = receiver.accept
+            precondition(target.registeredDraggedTypes.contains(.fileURL))
+        }
+        let files = ["Чёлка 1.txt", "a #2.pdf"].map { URL(fileURLWithPath: "/tmp/" + $0) }
+        precondition(board.writeObjects(files as [NSURL]))
+        precondition(notch.draggingEntered(drag) == .copy)
+        precondition(notch.draggingUpdated(drag) == .copy && notch.prepareForDragOperation(drag))
+        precondition(notch.performDragOperation(drag))
+        precondition(activity.transfers.files == files.map(\.standardizedFileURL))
+        activity.endHover()
+        activity.beginHover(playing: true)
+        precondition(activity.presentation(now: 0).0 == .transfers(activity.transfers))
+        let shelf = FileShelfView()
+        shelf.updateFiles(activity.transfers.files)
+        let table = shelf.documentView as! NSTableView
+        let exported = files.indices.compactMap { shelf.tableView(table, pasteboardWriterForRow: $0) }
+        board.clearContents()
+        precondition(board.writeObjects(exported))
+        precondition(DroppedFiles.read(board) == activity.transfers.files)
+        print("Native URL drop, hover and drag-out round trip passed")
+        board.clearContents()
+        precondition(board.setPropertyList(["/tmp/legacy file.txt"], forType: DroppedFiles.filenames))
+        drag.draggingSourceOperationMask = .generic
+        precondition(panel.draggingEntered(drag) == .generic && panel.performDragOperation(drag))
+        precondition(activity.transfers.files.first?.lastPathComponent == "legacy file.txt")
+        drag.draggingSourceOperationMask = .move
+        precondition(panel.draggingEntered(drag).isEmpty && !panel.performDragOperation(drag))
+        board.clearContents()
+        drag.draggingSourceOperationMask = .copy
+        precondition(board.writeObjects([URL(string: "https://example.com")! as NSURL]))
+        precondition(panel.draggingEntered(drag).isEmpty && !panel.performDragOperation(drag))
+        print("Legacy file lists accepted, move-only sources and web links rejected")
+        board.clearContents()
+        let delegate = ShelfPromise()
+        let promise = NSFilePromiseProvider(fileType: "public.plain-text", delegate: delegate)
+        withExtendedLifetime(delegate) {
+            precondition(board.writeObjects([promise]))
+            precondition(panel.draggingEntered(drag) == .copy && panel.prepareForDragOperation(drag))
+            precondition(DroppedFiles.read(board).isEmpty)
+            let receivers = board.readObjects(forClasses: [NSFilePromiseReceiver.self])
+            precondition(receivers?.count == 1 && receivers?.first is NSFilePromiseReceiver)
+            panel.draggingExited(drag)
+            print("Promised attachment recognized before drop")
+        }
     }
 }

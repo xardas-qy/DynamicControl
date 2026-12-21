@@ -124,14 +124,142 @@ final class DownloadWatcher: @unchecked Sendable {
 
 @MainActor
 enum DroppedFiles {
-    static func canRead(_ sender: any NSDraggingInfo) -> Bool {
-        sender.draggingSourceOperationMask.contains(.copy)
-            && sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    static let filenames = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+    static let promises = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+    static let types: [NSPasteboard.PasteboardType] = [.fileURL, filenames, .URL] + promises
+
+    static func operation(mask: NSDragOperation) -> NSDragOperation {
+        // The shelf only keeps references. Never tell a source to move or delete an original.
+        for op in [NSDragOperation.copy, .link, .generic] where mask.contains(op) { return op }
+        return []
     }
 
-    static func read(_ sender: any NSDraggingInfo) -> [URL] {
-        guard canRead(sender) else { return [] }
-        let objects = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
-        return (objects as? [URL] ?? []).filter(\.isFileURL).prefix(20).map(\.standardizedFileURL)
+    static func supports(_ pasteboard: NSPasteboard) -> Bool {
+        if pasteboard.availableType(from: [.fileURL, filenames] + promises) != nil { return true }
+        return pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    }
+
+    static func read(_ pasteboard: NSPasteboard) -> [URL] {
+        let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        var urls = (objects ?? []).compactMap { $0 as? URL }.filter(\.isFileURL)
+        if urls.isEmpty {
+            for item in (pasteboard.pasteboardItems ?? []).prefix(20) {
+                guard let string = item.string(forType: .fileURL) ?? item.string(forType: .URL),
+                      let url = URL(string: string), url.isFileURL else { continue }
+                urls.append(url)
+            }
+        }
+        if urls.isEmpty, let paths = pasteboard.propertyList(forType: filenames) as? [String] {
+            urls = paths.prefix(20).filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) }
+        }
+        return urls.prefix(20).map(\.standardizedFileURL)
+    }
+}
+
+/// A single destination covers the whole content view, including its padding and child controls.
+class FileDropView: NSView {
+    var receiveDrop: ((NSPasteboard) -> Bool)?
+    var dragHover: ((Bool) -> Void)?
+    private var valid = false
+    private var targeted = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        registerForDraggedTypes(DroppedFiles.types)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func updateTarget(_ active: Bool) {
+        guard targeted != active else { return }
+        targeted = active
+        dragHover?(active)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        valid = receiveDrop != nil && !(sender.draggingSource is NSTableView) && DroppedFiles.supports(sender.draggingPasteboard)
+        let op = draggingUpdated(sender)
+        trace("files", "entered target=\(type(of: self)) supported=\(valid) mask=\(sender.draggingSourceOperationMask.rawValue) operation=\(op.rawValue)")
+        return op
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let op = valid ? DroppedFiles.operation(mask: sender.draggingSourceOperationMask) : []
+        updateTarget(!op.isEmpty)
+        return op
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        !draggingUpdated(sender).isEmpty
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) { resetDrop() }
+    override func draggingEnded(_ sender: any NSDraggingInfo) { resetDrop() }
+
+    func resetDrop() {
+        valid = false
+        updateTarget(false)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        defer { resetDrop() }
+        guard !draggingUpdated(sender).isEmpty, let receiveDrop else { return false }
+        let accepted = receiveDrop(sender.draggingPasteboard)
+        trace("files", "drop target=\(type(of: self)) accepted=\(accepted)")
+        return accepted
+    }
+}
+
+@MainActor
+final class FileShelfReceiver {
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "DisplayControl file promises"
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    private var generation = 0
+    var deliver: (([URL]) -> Void)?
+
+    func reset() { generation &+= 1 }
+
+    // Called synchronously by performDragOperation. AppKit only allows a
+    // promised file to be requested inside a real destination callback.
+    func accept(_ pasteboard: NSPasteboard) -> Bool {
+        guard deliver != nil else { return false }
+        let urls = DroppedFiles.read(pasteboard)
+        if !urls.isEmpty {
+            deliver?(urls)
+            return true
+        }
+        // Some apps only create the attachment after a successful drop.
+        guard let receivers = pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver],
+              !receivers.isEmpty else { return false }
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DisplayControl-" + UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            trace("files", "temporary folder creation failed")
+            return false
+        }
+        let token = generation
+        trace("files", "receiving promised files count=\(min(20, receivers.count))")
+        for receiver in receivers.prefix(20) {
+            receiver.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: queue) { [weak self] url, error in
+                guard error == nil, url.isFileURL,
+                      url.resolvingSymlinksInPath().deletingLastPathComponent().path == folder.resolvingSymlinksInPath().path,
+                      FileManager.default.fileExists(atPath: url.path) else {
+                    trace("files", "promised file unavailable")
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard let self, self.generation == token else { return }
+                    self.deliver?([url])
+                }
+            }
+        }
+        return true
     }
 }
