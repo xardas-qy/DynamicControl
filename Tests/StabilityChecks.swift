@@ -39,6 +39,7 @@ struct StabilityChecks {
         panelRecoveryBudget()
         fileTransfers()
         fileShelfDrag()
+        shelfActionsAndPrivacy()
         notificationHistory()
         controlsAndGestures()
         indicatorPreferences()
@@ -601,6 +602,80 @@ struct StabilityChecks {
         print("File shelf takes priority over music, retains files after drag, and exports native file URLs")
     }
 
+    @MainActor
+    private static func shelfActionsAndPrivacy() {
+        let files = (0...20).map { URL(fileURLWithPath: "/tmp/DisplayControl-\($0).pdf").standardizedFileURL }
+        var activity = NotchActivity()
+        activity.stageFiles(Array(files.prefix(19)))
+        activity.stageFiles(Array(files.suffix(2)))
+        precondition(activity.transfers.feedback == "Добавлено 1 из 2")
+        let full = [files[19]] + Array(files.prefix(19))
+        activity.stageFiles([files[20]])
+        precondition(activity.transfers.files == full && activity.transfers.available == 0)
+        activity.stageFiles([full[0]])
+        precondition(activity.transfers.feedback == "Уже на полке")
+        activity.fileFeedback(nil)
+        let view = TransferView()
+        view.update(activity.transfers)
+        let table = view.shelf.documentView as! NSTableView
+        var sent: [[URL]] = []
+        view.share = { sent.append($0); return true }
+        view.shareFiles()
+        precondition(sent.isEmpty)
+        table.selectRowIndexes([2], byExtendingSelection: false)
+        view.shareFiles()
+        table.selectRowIndexes([1, 16], byExtendingSelection: false)
+        view.shareFiles()
+        let selected = [full[1], full[16]]
+        let mark = view.shelf.bookmark
+        view.shelf.selectAllFiles()
+        view.shareFiles()
+        precondition(sent == [[full[2]], selected, full])
+        var failed = false
+        view.share = { _ in false }
+        view.shareUnavailable = { failed = true }
+        view.shareFiles()
+        precondition(failed)
+        let restored = TransferView()
+        restored.update(TransferState(files: Array(full.reversed())))
+        restored.shelf.restore(mark)
+        precondition(restored.shelf.selectedFiles == Array(selected.reversed()))
+        restored.removeFiles = { activity.removeFiles($0) }
+        restored.discardFiles()
+        precondition(activity.transfers.files == full.filter { !selected.contains($0) })
+        restored.update(activity.transfers)
+        restored.shelf.restore(mark)
+        precondition(restored.shelf.selectedFiles.isEmpty)
+        let original = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let data = Data("original".utf8)
+        try! data.write(to: original)
+        defer { try? FileManager.default.removeItem(at: original) }
+        activity.stageFiles([original])
+        activity.removeFiles([original.standardizedFileURL])
+        activity.clearFiles()
+        precondition((try? Data(contentsOf: original)) == data)
+
+        activity.privatePreviews = true
+        activity.beginHover(playing: true)
+        let notice = NotchNotification(source: "Test", symbol: "bell", title: "Hidden", body: "Private")
+        activity.receive(.notification(notice), now: 2)
+        let preview = activity.presentation(now: 3)
+        precondition(preview.0 == .summary(notices: 1, files: 0, downloads: 0) && preview.expires == 6)
+        precondition(activity.presentation(now: 6).0 == .controls && !activity.wantsKeyboard)
+        activity.endHover()
+        activity.stageFiles([files[0]])
+        activity.beginHover(playing: true)
+        precondition(activity.presentation(now: 7).0 == .summary(notices: 1, files: 1, downloads: 0))
+        activity.openTransfers()
+        precondition(activity.wantsKeyboard && activity.presentation(now: 8).0 == .transfers(activity.transfers))
+        activity.receive(.notification(notice), now: 9)
+        precondition(activity.presentation(now: 10).0 == .summary(notices: 2, files: 1, downloads: 0))
+        precondition(activity.presentation(now: 13).0 == .transfers(activity.transfers))
+        activity.openInbox()
+        precondition(activity.wantsKeyboard && activity.presentation(now: 14).0 == .inbox([notice, notice]))
+        print("AirDrop selection (0/1/2/20), shelf capacity, restoration, originals and private previews passed")
+    }
+
     private static func blockedService() {
         let banner = ServiceRunLoop(name: "Test stalled AX service")
         let input = ServiceRunLoop(name: "Test input service")
@@ -793,7 +868,7 @@ extension StabilityChecks {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
         let receiver = FileShelfReceiver()
-        receiver.deliver = { urls in
+        receiver.deliver = { urls, _ in
             deliveries += 1
             activity.stageFiles(urls)
             activity.showStagedFiles()
@@ -825,7 +900,18 @@ extension StabilityChecks {
         board.clearContents()
         precondition(board.writeObjects(exported))
         precondition(DroppedFiles.read(board) == activity.transfers.files)
-        print("Native URL drop, hover and drag-out round trip passed")
+        notch.canAcceptFiles = { false }
+        precondition(notch.draggingEntered(drag).isEmpty && !notch.prepareForDragOperation(drag))
+        notch.draggingExited(drag)
+        notch.canAcceptFiles = nil
+        let batch = (0..<23).map { URL(fileURLWithPath: "/tmp/drop-\($0).txt") }
+        board.clearContents()
+        precondition(board.writeObjects(batch as [NSURL]))
+        let result = DroppedFiles.batch(board)
+        precondition(result.urls.count == TransferState.capacity && result.offered == batch.count)
+        board.clearContents()
+        precondition(board.writeObjects(exported))
+        print("Native URL drop, full shelf rejection, batch count, hover and drag-out round trip passed")
         var hoverChanges: [Bool] = []
         notch.dragHover = { hoverChanges.append($0) }
         drag.draggingSequenceNumber = 46

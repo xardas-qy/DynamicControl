@@ -192,6 +192,8 @@ private final class ArtworkRequest: NSObject, URLSessionTaskDelegate {
 @MainActor
 final class MusicPlayback: NSObject {
     nonisolated private static let ids = ["com.apple.Music", "com.spotify.client"]
+    static let accessMessage = "Нужен доступ к плееру"
+    private var failedTrack: MusicTrack?
     private var preferred: String?
     private var reader: Task<Void, Never>?
     private var dirty = false
@@ -223,6 +225,7 @@ final class MusicPlayback: NSObject {
         commandTask?.cancel()
         dirty = false
         track = nil
+        failedTrack = nil
         message = nil
         changed?()
         DistributedNotificationCenter.default().removeObserver(self)
@@ -280,7 +283,9 @@ final class MusicPlayback: NSObject {
                 trace("music", "read complete available=\(result.0 != nil) playing=\(result.0?.playing == true) denied=\(result.1)")
                 guard !Task.isCancelled else { break }
                 guard commandVersion == version else { continue }
-                let error = result.0 == nil && result.1 ? "Разреши управление плеером в настройках «Автоматизация»." : nil
+                if let failedTrack, result.0?.isSameTrack(as: failedTrack) != true { self.failedTrack = nil }
+                let error = result.0 == nil && result.1 ? Self.accessMessage :
+                    (failedTrack == nil ? nil : "Плеер не принял команду")
                 if track != result.0 || message != error {
                     track = result.0
                     message = error
@@ -324,8 +329,10 @@ final class MusicPlayback: NSObject {
             commandTask = nil
             trace("music", "command complete success=\(success)")
             guard active else { return }
+            if success { failedTrack = nil }
             if !success && !Task.isCancelled {
-                message = "Плеер не принял команду."
+                failedTrack = track
+                message = "Плеер не принял команду"
                 changed?()
             }
             refresh()

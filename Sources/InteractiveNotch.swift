@@ -33,6 +33,7 @@ final class InteractiveNotch {
     private let highlight = NSView()
     private let gradient = CAGradientLayer()
     private let expansion = CAShapeLayer()
+    private let dropMark = CAShapeLayer()
     private let hitPanel = NotchHoverWindow()
     private let highlightPanel = NotchHoverWindow()
     private var hovering = false
@@ -48,6 +49,7 @@ final class InteractiveNotch {
     var receiveDrop: ((NSPasteboard) -> Bool)? {
         didSet { dropView.receiveDrop = receiveDrop }
     }
+    var canAcceptFiles: (() -> Bool)? { didSet { dropView.canAcceptFiles = canAcceptFiles } }
     var dragHover: ((Bool) -> Void)?
 
     init() {
@@ -89,6 +91,11 @@ final class InteractiveNotch {
         expansion.fillColor = NSColor.black.cgColor
         expansion.opacity = 0
         highlight.layer?.addSublayer(expansion)
+        dropMark.strokeColor = NSColor.white.cgColor
+        dropMark.lineCap = .round
+        dropMark.lineWidth = 1.5
+        dropMark.isHidden = true
+        highlight.layer?.addSublayer(dropMark)
     }
 
     func reposition() {
@@ -195,7 +202,7 @@ final class InteractiveNotch {
             }
         }
         CATransaction.commit()
-        if band == nil { updateHighlight(immediate: true) }
+        updateHighlight(immediate: true)
     }
 
     private func setHovering(_ inside: Bool, immediate: Bool = false) {
@@ -208,7 +215,7 @@ final class InteractiveNotch {
     }
 
     private func updateHighlight(immediate: Bool = false) {
-        let inside = (hovering || draggingFiles) && !panelVisible && !bandActive
+        let inside = (draggingFiles || (hovering && NSEvent.pressedMouseButtons & 1 == 0)) && !panelVisible && !bandActive
         let previous = gradient.presentation() ?? gradient
         let oldBounds = previous.bounds
         let oldOpacity = previous.opacity
@@ -216,6 +223,21 @@ final class InteractiveNotch {
         let newBounds = CGRect(origin: .zero, size: inside ? highlightPanel.frame.size : notchSize)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        dropMark.isHidden = !draggingFiles
+        if draggingFiles {
+            // Decorate only the existing surface. Never move a drag destination.
+            dropMark.frame = CGRect(origin: .zero, size: highlightPanel.frame.size)
+            let path = CGMutablePath()
+            let y = dropMark.bounds.midY
+            let offset = notchSize.width / 2 + 4
+            for x in [dropMark.bounds.midX - offset, dropMark.bounds.midX + offset] {
+                path.move(to: CGPoint(x: x - 2.5, y: y))
+                path.addLine(to: CGPoint(x: x + 2.5, y: y))
+                path.move(to: CGPoint(x: x, y: y - 2.5))
+                path.addLine(to: CGPoint(x: x, y: y + 2.5))
+            }
+            dropMark.path = path
+        }
         gradient.removeAllAnimations()
         gradient.bounds = newBounds
         gradient.opacity = inside ? 1 : 0

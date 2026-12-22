@@ -4,6 +4,7 @@ enum NotchPresentation: Equatable {
     case level(LevelIndicator)
     case keyboardLayout(KeyboardLayoutChange)
     case controls
+    case summary(notices: Int, files: Int, downloads: Int, feedback: String? = nil)
     case notification(NotchNotification)
     case inbox([NotchNotification])
     case transfers(TransferState)
@@ -20,6 +21,7 @@ extension NotchPresentation {
         case .level(let level): "level.\(level.control)"
         case .keyboardLayout: "keyboardLayout"
         case .controls: "controls"
+        case .summary: "private summary"
         case .notification: "notification"
         case .inbox(let notices): "inbox count=\(notices.count)"
         case .transfers(let state): "transfers downloads=\(state.downloads.count) files=\(state.files.count)"
@@ -28,6 +30,8 @@ extension NotchPresentation {
 }
 
 struct NotchActivity {
+    var privatePreviews = false
+    var wantsKeyboard: Bool { openPanel != nil && !isHoverOpen }
     var levelDuration = IndicatorDuration.standard.seconds
     private var level: (indicator: LevelIndicator, expires: TimeInterval)?
     private var keyboardLayout: (change: KeyboardLayoutChange, expires: TimeInterval)?
@@ -114,16 +118,37 @@ struct NotchActivity {
         }
     }
 
-    mutating func stageFiles(_ urls: [URL]) {
+    mutating func stageFiles(_ urls: [URL], offered: Int? = nil) {
         var known = Set(transfers.files)
         let incoming = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { known.insert($0).inserted }
-        transfers.files = Array((incoming + transfers.files).prefix(20))
+        let accepted = Array(incoming.prefix(transfers.available))
+        transfers.files.insert(contentsOf: accepted, at: 0)
+        let total = max(offered ?? 0, urls.count)
+        if accepted.count == total {
+            transfers.feedback = nil
+        } else if accepted.isEmpty && incoming.isEmpty && !urls.isEmpty {
+            transfers.feedback = "Уже на полке"
+        } else if accepted.isEmpty && transfers.available == 0 {
+            transfers.feedback = "Полка заполнена. Освободи место."
+        } else {
+            transfers.feedback = "Добавлено \(accepted.count) из \(total)"
+        }
     }
 
-    mutating func clearFiles() { transfers.files = [] }
+    mutating func fileFeedback(_ message: String?) { transfers.feedback = message }
+
+    mutating func removeFiles(_ urls: Set<URL>) {
+        transfers.files.removeAll { urls.contains($0) }
+        transfers.feedback = nil
+    }
+
+    mutating func clearFiles() {
+        transfers.files = []
+        transfers.feedback = nil
+    }
 
     mutating func showStagedFiles() {
-        guard !transfers.files.isEmpty else { return }
+        guard !transfers.files.isEmpty || transfers.feedback != nil else { return }
         let pinned = openPanel == .transfers
         dismiss()
         openPanel = pinned ? .transfers : .hoverTransfers
@@ -195,6 +220,12 @@ struct NotchActivity {
         }
         if let keyboardLayout {
             return (.keyboardLayout(keyboardLayout.change), keyboardLayout.expires)
+        }
+        let privateHover = openPanel == .hoverInbox || openPanel == .hoverTransfers
+        if privatePreviews && (privateHover || banner != nil || (openPanel == nil && downloadNoticeUntil != nil)) {
+            return (.summary(notices: inbox.count, files: transfers.files.count,
+                             downloads: transfers.downloads.count, feedback: transfers.feedback),
+                    privateHover ? nil : (banner?.expires ?? downloadNoticeUntil))
         }
         if inboxOpen {
             if let newestFirst { return (.inbox(newestFirst), nil) }

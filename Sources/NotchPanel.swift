@@ -68,6 +68,7 @@ final class NotchPanel: NSObject {
     var clearNotices: (() -> Void)?
     var hoverChanged: ((Bool) -> Void)?
     var inboxGestureEnded: (() -> Void)?
+    private var swipeTimeout: Timer?
     var enableDownloads: (() -> Void)?
     var receiveDrop: ((NSPasteboard) -> Bool)? {
         didSet {
@@ -75,10 +76,20 @@ final class NotchPanel: NSObject {
             transferView?.acceptsDrops = receiveDrop != nil
         }
     }
-    var dragHover: ((Bool) -> Void)? {
-        didSet { viewport.dragHover = dragHover }
-    }
-    var clearFiles: (() -> Void)?
+    var canAcceptFiles: (() -> Bool)? { didSet { viewport.canAcceptFiles = canAcceptFiles } }
+    var dragHover: ((Bool) -> Void)?
+    var addFiles: (() -> Void)?
+    var removeFiles: ((Set<URL>) -> Void)?
+    var fileError: ((String) -> Void)?
+    var openTransfers: (() -> Void)?
+    var requestAccess: (() -> Void)?
+    private var bookmark = ShelfBookmark()
+    private var pendingBookmark: ShelfBookmark?
+    private var keyboardOwner: pid_t?
+    private var keyboardRequested = false
+    private var feedbackTask: Task<Void, Never>?
+    private let feedback = NSTextField(labelWithString: "")
+    private var acceptsKeyboard = false
     var fileDragChanged: ((Bool) -> Void)?
     private var repositionAfterFileDrag = false
     private var controls: NotchControls?
@@ -134,11 +145,29 @@ final class NotchPanel: NSObject {
     override init() {
         super.init()
         viewport.hover = { [weak self] in self?.hoverChanged?($0) }
+        viewport.dragHover = { [weak self] inside in
+            self?.chrome.setDropTarget(inside)
+            self?.dragHover?(inside)
+        }
         chrome.clipsToBounds = true
         viewport.clipsToBounds = true
         chrome.frame = viewport.bounds
         chrome.autoresizingMask = [.width, .height]
         viewport.addSubview(chrome)
+        feedback.wantsLayer = true
+        feedback.layer?.backgroundColor = NSColor.black.cgColor
+        feedback.layer?.cornerRadius = 9
+        feedback.textColor = .white
+        feedback.alignment = .center
+        feedback.font = .systemFont(ofSize: 13, weight: .medium)
+        feedback.isHidden = true
+        feedback.translatesAutoresizingMaskIntoConstraints = false
+        chrome.addSubview(feedback)
+        NSLayoutConstraint.activate([
+            feedback.centerXAnchor.constraint(equalTo: chrome.centerXAnchor),
+            feedback.centerYAnchor.constraint(equalTo: chrome.centerYAnchor),
+            feedback.widthAnchor.constraint(equalTo: chrome.widthAnchor, constant: -24)
+        ])
         attachViewport()
     }
 
@@ -162,17 +191,82 @@ final class NotchPanel: NSObject {
     }
 
     private func attachViewport() {
+        window.command = { [weak self] event in
+            guard let self, !isDraggingFiles else { return false }
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if event.keyCode == 53 && flags.isEmpty { dismiss?(); return true }
+            guard let view = transferView else { return false }
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a" {
+                view.shelf.selectAllFiles()
+                return true
+            }
+            if flags.isEmpty, event.keyCode == 51 || event.keyCode == 117 {
+                view.discardFiles()
+                return true
+            }
+            return false
+        }
         window.scroll = { [weak self] event in
             guard let self, case .inbox = presentation, let inbox else { return false }
             let wasHandlingGesture = inbox.isHandlingGesture
             let handled = inbox.handleScroll(event, remove: removeNotice, close: dismiss)
-            if wasHandlingGesture && !inbox.isHandlingGesture { inboxGestureEnded?() }
+            if inbox.isHandlingGesture {
+                // AppKit may omit .ended when a gesture crosses windows or Spaces.
+                if let swipeTimeout {
+                    swipeTimeout.fireDate = Date(timeIntervalSinceNow: 1)
+                } else {
+                    let timer = Timer(timeInterval: 1, target: self, selector: #selector(expireSwipe), userInfo: nil, repeats: false)
+                    swipeTimeout = timer
+                    RunLoop.main.add(timer, forMode: .common)
+                }
+            } else if wasHandlingGesture {
+                swipeTimeout?.invalidate()
+                swipeTimeout = nil
+                inboxGestureEnded?()
+            }
             return handled
         }
         window.contentView = viewport
     }
 
-    func show(_ next: NotchPresentation) {
+    @objc private func expireSwipe() {
+        swipeTimeout = nil
+        guard let inbox, inbox.isHandlingGesture else { return }
+        inbox.cancelSwipe()
+        inboxGestureEnded?()
+    }
+
+    func requestKeyboardFocus() {
+        keyboardRequested = true
+    }
+
+    private func updateKeyboardFocus() {
+        let eligible = acceptsKeyboard && (transferView != nil || controls != nil || inbox != nil)
+        if !eligible {
+            if window.isKeyWindow {
+                keyboardOwner = acceptsKeyboard ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+                window.resignKey()
+            }
+            window.keyboardEnabled = false
+            if !acceptsKeyboard { keyboardRequested = false; keyboardOwner = nil }
+            return
+        }
+        window.keyboardEnabled = true
+        let owner = keyboardOwner
+        keyboardOwner = nil
+        guard keyboardRequested || (owner != nil && owner == NSWorkspace.shared.frontmostApplication?.processIdentifier) else { return }
+        keyboardRequested = false
+        window.makeKey()
+        if let table = transferView?.shelf.documentView {
+            window.makeFirstResponder(table)
+        } else {
+            window.selectNextKeyView(nil)
+        }
+    }
+
+    func show(_ next: NotchPresentation, keyboard: Bool = false) {
+        acceptsKeyboard = keyboard
+        defer { if presentation != nil { updateKeyboardFocus() } }
         let isReturning = presentation == nil
         let changed = next != presentation
         let changedHUD = next.isMediaHUD != (presentation?.isMediaHUD == true)
@@ -213,10 +307,11 @@ final class NotchPanel: NSObject {
         guard let failed = presentation else { return }
         trace("panel", "visibility failed \(failed.diagnosticKind) \(windowState())")
         presentation = nil
+        acceptsKeyboard = false
+        updateKeyboardFocus()
         cancelVisibilityCheck()
         stopAnimation()
         inbox?.cancelSwipe()
-        chrome.onClick = nil
         finishHiding()
         visibilityFailed?(failed)
     }
@@ -282,12 +377,14 @@ final class NotchPanel: NSObject {
         stopAnimation()
         let previous = window
         let oldNumber = previous.windowNumber
+        let hadFocus = previous.isKeyWindow
         previous.orderOut(nil)
         previous.scroll = nil
         previous.contentView = nil
         window = Self.makeWindow()
         attachViewport()
         previous.close()
+        if hadFocus { keyboardRequested = true }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         restoreExpandedOutline()
@@ -295,6 +392,7 @@ final class NotchPanel: NSObject {
         window.orderFrontRegardless()
         finishShowing()
         CATransaction.commit()
+        updateKeyboardFocus()
         trace("panel", "window replaced old=\(oldNumber) new=\(window.windowNumber)")
     }
 
@@ -309,10 +407,11 @@ final class NotchPanel: NSObject {
         guard presentation != nil else { return }
         trace("panel", "hide \(windowState())")
         presentation = nil
+        acceptsKeyboard = false
+        updateKeyboardFocus()
         cancelVisibilityCheck()
         inbox?.cancelSwipe()
         controls?.stop()
-        chrome.onClick = nil
         if window.isVisible {
             transition(show: false)
         } else {
@@ -361,6 +460,8 @@ final class NotchPanel: NSObject {
     func close() {
         trace("panel", "close \(windowState())")
         presentation = nil
+        acceptsKeyboard = false
+        updateKeyboardFocus()
         cancelVisibilityCheck()
         controls?.stop()
         stopAnimation()
@@ -472,9 +573,9 @@ final class NotchPanel: NSObject {
         if reduce {
             duration = 0.16
         } else if case .keyboardLayout = presentation {
-            duration = opening ? 0.30 : 0.23
+            duration = opening ? 0.22 : 0.16
         } else {
-            duration = opening ? 0.48 : (show ? 0.37 : 0.32)
+            duration = presentation?.isMediaHUD == true ? 0.22 : (opening ? 0.32 : (show ? 0.24 : 0.20))
         }
         let moves = !reduce && current != target
         // Give Core Animation one surface for the whole transition. Resizing and relaying out
@@ -544,6 +645,10 @@ final class NotchPanel: NSObject {
 
     private func finishShowing() {
         chrome.layoutSubtreeIfNeeded()
+        if let mark = pendingBookmark, let transferView {
+            transferView.shelf.restoreScroll(mark)
+            pendingBookmark = nil
+        }
         trace("panel", "animation finished \(windowState()) contentArea=\(chrome.contentArea.frame) notchDepth=\(notchDepth)")
         if presentation != nil && visibilityAction() != .confirmed { verifyVisibility() }
         content?.settle()
@@ -552,6 +657,7 @@ final class NotchPanel: NSObject {
     }
 
     private func finishHiding() {
+        feedback.isHidden = true
         viewport.resetDrop()
         window.orderOut(nil)
         topBandChanged?(nil)
@@ -564,13 +670,26 @@ final class NotchPanel: NSObject {
         controls?.stop()
         controls = nil
         indicator = nil
+        swipeTimeout?.invalidate()
+        swipeTimeout = nil
         inbox = nil
+        if let transferView {
+            bookmark = pendingBookmark ?? transferView.shelf.bookmark
+            bookmark.selection = Set(transferView.shelf.selectedFiles)
+            pendingBookmark = nil
+        }
         transferView = nil
         hoverChanged?(false)
         visibilityChanged?(false)
     }
 
+    func forgetShelfSelection() {
+        bookmark = ShelfBookmark()
+        pendingBookmark = nil
+    }
+
     private func updateContent(_ presentation: NotchPresentation) -> Bool {
+        feedback.isHidden = true
         if case .transfers(let state) = presentation, let transferView {
             transferView.update(state)
             let height = transferView.panelHeight
@@ -589,7 +708,6 @@ final class NotchPanel: NSObject {
             return true
         }
         if case .level(let level) = presentation, let indicator {
-            chrome.onClick = openInbox
             return updateLevel(level, in: indicator, animated: window.isVisible && !reducedMotion)
         }
 
@@ -603,10 +721,16 @@ final class NotchPanel: NSObject {
         controls?.stop()
         controls = nil
         inbox?.cancelSwipe()
+        swipeTimeout?.invalidate()
+        swipeTimeout = nil
         inbox = nil
+        if let transferView {
+            bookmark = pendingBookmark ?? transferView.shelf.bookmark
+            bookmark.selection = Set(transferView.shelf.selectedFiles)
+            pendingBookmark = nil
+        }
         transferView = nil
         indicator = nil
-        chrome.onClick = nil
         let view: NSView
         let verticalInset: CGFloat
         var horizontalInset: CGFloat = 18
@@ -617,20 +741,40 @@ final class NotchPanel: NSObject {
             size = NSSize(width: LevelView.panelWidth(showsNumber: showsNumber, style: style), height: 39)
             let levelView = LevelView(level, showsNumber: showsNumber, style: style)
             indicator = levelView
-            chrome.onClick = openInbox
             view = levelView
             verticalInset = 8
         case .keyboardLayout(let change):
-            size = NSSize(width: 166, height: 39)
-            view = KeyboardLayoutView(change)
-            chrome.onClick = openInbox
+            let keyboard = KeyboardLayoutView(change)
+            size = NSSize(width: max(166, ceil(keyboard.fittingSize.width) + 24), height: 39)
+            view = keyboard
             verticalInset = 7
             horizontalInset = 12
+        case .summary(let notices, let files, let downloads, let message):
+            let messages = OverlayButton(title: "Уведомления · \(notices)", target: self, action: #selector(revealInbox))
+            let items = OverlayButton(title: "Файлы · \(files)", target: self, action: #selector(revealFiles))
+            items.toolTip = "Загрузок — \(downloads)"
+            let summary = stack([messages, items], spacing: 10)
+            summary.distribution = .fillEqually
+            summary.appearance = NSAppearance(named: .darkAqua)
+            if let message {
+                let info = label(message, size: 12, muted: true)
+                info.alignment = .center
+                let rows = NSStackView(views: [summary, info])
+                rows.orientation = .vertical
+                rows.spacing = 8
+                summary.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
+                summary.heightAnchor.constraint(equalToConstant: 28).isActive = true
+                view = rows
+            } else {
+                view = summary
+            }
+            size = NSSize(width: 360, height: message == nil ? 52 : 84)
+            verticalInset = 12
         case .controls:
             let controls = NotchControls()
             self.controls = controls
             controlsChanged?(controls)
-            size = NSSize(width: 354, height: controls.panelHeight)
+            size = NSSize(width: 360, height: controls.panelHeight)
             view = controls
             verticalInset = 12
         case .notification(let notice):
@@ -642,6 +786,8 @@ final class NotchPanel: NSObject {
             horizontalInset = 0
         case .inbox(let notices):
             let inbox = InboxCards { [weak self] url in self?.openNotificationApplication(at: url) }
+            inbox.dismissNotice = { [weak self] in self?.removeNotice?($0) }
+            inbox.requestAccess = { [weak self] in self?.requestAccess?() }
             inbox.visibleRows = inboxRowLimit
             self.inbox = inbox
             inbox.update(notices, opening: true)
@@ -653,7 +799,9 @@ final class NotchPanel: NSObject {
             transfers.acceptsDrops = receiveDrop != nil
             transfers.close = { [weak self] in self?.dismiss?() }
             transfers.enableDownloads = { [weak self] in self?.enableDownloads?() }
-            transfers.clearFiles = { [weak self] in self?.clearFiles?() }
+            transfers.addFiles = { [weak self] in self?.addFiles?() }
+            transfers.removeFiles = { [weak self] in self?.removeFiles?($0) }
+            transfers.shareUnavailable = { [weak self] in self?.fileError?("AirDrop сейчас недоступен") }
             transfers.dragChanged = { [weak self] dragging in
                 guard let self else { return }
                 if dragging {
@@ -672,8 +820,10 @@ final class NotchPanel: NSObject {
                 }
             }
             transfers.update(state)
+            transfers.shelf.restore(bookmark)
+            if let top = bookmark.first, state.files.contains(top) { pendingBookmark = bookmark }
             transferView = transfers
-            size = NSSize(width: 350, height: transfers.panelHeight)
+            size = NSSize(width: 360, height: transfers.panelHeight)
             view = transfers
             verticalInset = 12
         }
@@ -706,6 +856,9 @@ final class NotchPanel: NSObject {
         contentWidth?.constant = width
         return true
     }
+
+    @objc private func revealInbox() { openInbox?() }
+    @objc private func revealFiles() { openTransfers?() }
 
     private func makeInbox(_ cards: InboxCards) -> NSView {
         let header = NSView()
@@ -776,7 +929,16 @@ final class NotchPanel: NSObject {
                 guard let self, content === clickedContent, presentation != nil else { return }
                 dismiss?()
             } catch {
-                NSSound.beep()
+                guard let self, content === clickedContent, presentation != nil else { return }
+                let message = "Не удалось открыть приложение"
+                feedback.stringValue = message
+                feedback.isHidden = false
+                announce(message, in: window)
+                feedbackTask?.cancel()
+                feedbackTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    self?.feedback.isHidden = true
+                }
             }
         }
     }
@@ -794,6 +956,7 @@ struct InboxSwipe {
     private var velocity: CGFloat = 0
     private(set) var isTracking = false
     var eatsMomentum: Bool { axis == .horizontal || axis == .closed }
+    var isClosing: Bool { axis == .closed }
 
     mutating func accept(phase: NSEvent.Phase, x dx: CGFloat, up dy: CGFloat, at time: TimeInterval,
                          hasCard: Bool, canClose: Bool) -> Action {
@@ -862,13 +1025,16 @@ final class HoverViewport: FileDropView {
 }
 
 private final class OverlayWindow: NSPanel {
+    var keyboardEnabled = false
+    var command: ((NSEvent) -> Bool)?
     var scroll: ((NSEvent) -> Bool)?
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown && isKeyWindow && keyboardEnabled && command?(event) == true { return }
         if event.type == .scrollWheel && scroll?(event) == true { return }
         super.sendEvent(event)
     }
 
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { keyboardEnabled }
     override var canBecomeMain: Bool { false }
 }
 
@@ -924,8 +1090,15 @@ private final class NotchContent: NSView {
 
 final class NotchChrome: NSView {
     private let silhouette = CAShapeLayer()
+    private let dropOutline = CAShapeLayer()
+
+    func setDropTarget(_ active: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dropOutline.isHidden = !active
+        CATransaction.commit()
+    }
     let contentArea = NSView()
-    var onClick: (() -> Void)?
     var visualOpacity: Float { layer?.presentation()?.opacity ?? layer?.opacity ?? 1 }
 
     override init(frame: NSRect) {
@@ -937,6 +1110,11 @@ final class NotchChrome: NSView {
         contentArea.clipsToBounds = true
         contentArea.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentArea)
+        dropOutline.isHidden = true
+        dropOutline.fillColor = nil
+        dropOutline.strokeColor = NSColor.systemCyan.cgColor
+        dropOutline.lineWidth = 4
+        layer?.addSublayer(dropOutline)
         NSLayoutConstraint.activate([
             contentArea.topAnchor.constraint(equalTo: topAnchor),
             contentArea.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -948,6 +1126,8 @@ final class NotchChrome: NSView {
     required init?(coder: NSCoder) { nil }
 
     func setOutline(_ path: CGPath, through frames: [CGPath] = [], duration: TimeInterval = 0) {
+        dropOutline.frame = bounds
+        dropOutline.path = path
         silhouette.frame = bounds
         silhouette.path = path
         silhouette.removeAnimation(forKey: "reveal")
@@ -978,18 +1158,7 @@ final class NotchChrome: NSView {
         return IslandSilhouette.visiblePose(path: path, canvas: canvas)
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let hit = super.hitTest(point)
-        return hit != nil && onClick != nil ? self : hit
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
-    }
-
-    override func mouseDown(with event: NSEvent) {}
 }
 
 private final class KeyboardLayoutView: NSView {
@@ -1000,7 +1169,7 @@ private final class KeyboardLayoutView: NSView {
         globe.widthAnchor.constraint(equalToConstant: 19).isActive = true
         let previous = label(change.previous.abbreviation, size: 13, weight: .semibold, muted: true)
         previous.alignment = .center
-        previous.widthAnchor.constraint(equalToConstant: 29).isActive = true
+        previous.widthAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
         let arrow = NSImageView(image: symbol("arrow.right", size: 10))
         arrow.contentTintColor = NSColor.white.withAlphaComponent(0.55)
         arrow.widthAnchor.constraint(equalToConstant: 15).isActive = true
@@ -1011,16 +1180,17 @@ private final class KeyboardLayoutView: NSView {
         pill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.17).cgColor
         pill.layer?.cornerRadius = 9
         pill.layer?.cornerCurve = .continuous
-        pill.widthAnchor.constraint(equalToConstant: 43).isActive = true
+        pill.widthAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
         pill.heightAnchor.constraint(equalToConstant: 25).isActive = true
         selected.translatesAutoresizingMaskIntoConstraints = false
         pill.addSubview(selected)
         NSLayoutConstraint.activate([
             selected.centerXAnchor.constraint(equalTo: pill.centerXAnchor),
             selected.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
-            selected.widthAnchor.constraint(lessThanOrEqualToConstant: 37)
+            selected.widthAnchor.constraint(lessThanOrEqualTo: pill.widthAnchor, constant: -10)
         ])
-        pin(stack([globe, previous, arrow, pill], spacing: 9))
+        previous.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        pin(stack([globe, previous, arrow, pill], spacing: 8))
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityLabel("Раскладка \(change.selected.abbreviation)")
@@ -1050,7 +1220,9 @@ private final class LevelView: NSView {
         icon.heightAnchor.constraint(equalToConstant: 19).isActive = true
         bar.heightAnchor.constraint(equalToConstant: 23).isActive = true
         value.alignment = .right
-        value.widthAnchor.constraint(equalToConstant: Self.numberWidth).isActive = true
+        value.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.numberWidth).isActive = true
+        value.setContentCompressionResistancePriority(.required, for: .horizontal)
+        value.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         pin(stack([icon, bar, value], spacing: Self.spacing))
         setAccessibilityElement(true)
@@ -1084,7 +1256,7 @@ private final class LevelBar: NSView {
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        track.strokeColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        track.strokeColor = NSColor.white.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.58 : 0.38).cgColor
         for stroke in [track, fill] {
             stroke.fillColor = nil
             stroke.lineCap = .round
@@ -1140,75 +1312,95 @@ private final class LevelBar: NSView {
     }
 }
 
-private final class TransferView: NSView {
+final class TransferView: NSView {
     var close: (() -> Void)?
     var enableDownloads: (() -> Void)?
-    var clearFiles: (() -> Void)?
+    var addFiles: (() -> Void)?
+    var removeFiles: ((Set<URL>) -> Void)?
     var dragChanged: ((Bool) -> Void)?
-    private let shelf = FileShelfView()
+    let shelf = FileShelfView()
     private lazy var shelfHeight = shelf.heightAnchor.constraint(equalToConstant: 0)
     private let downloads = NSStackView()
-    private let fileLabel = label("", size: 12, muted: true)
-    private lazy var selectAll = OverlayButton(title: "Все", target: self, action: #selector(selectAllFiles))
+    private let count = label("", size: 12, weight: .medium, muted: true)
+    private let status = label("", size: 12, muted: true)
+    private lazy var selectAll = OverlayButton(title: "Выбрать все", target: self, action: #selector(selectAllFiles))
     private lazy var airDrop = OverlayButton(title: "AirDrop", target: self, action: #selector(shareFiles))
-    private lazy var clear = OverlayButton(title: "Очистить", target: self, action: #selector(discardFiles))
+    private lazy var remove = OverlayButton(title: "Убрать", target: self, action: #selector(discardFiles))
     private var state = TransferState()
-    private var downloadRows = 1
-    var panelHeight: CGFloat { 84 + CGFloat(downloadRows) * 21 + (state.files.isEmpty ? 0 : shelf.visibleHeight + 8) }
+    private var downloadRows = 0
+    private var footer = NSStackView()
+    var acceptsDrops = true { didSet { updateStatus() } }
+    var panelHeight: CGFloat {
+        var heights: [CGFloat] = [28]
+        if !shelf.isHidden { heights.append(shelf.visibleHeight) }
+        if !downloads.isHidden { heights.append(24 * CGFloat(downloadRows)) }
+        if !status.isHidden { heights.append(24) }
+        if !footer.isHidden { heights.append(28) }
+        return 24 + heights.reduce(0, +) + 8 * CGFloat(heights.count - 1)
+    }
     var isDraggingFiles: Bool { shelf.isDraggingFiles }
 
     init() {
         super.init(frame: .zero)
-        appearance = NSAppearance(named: .darkAqua)
-        let title = label("Файлы", size: 15, weight: .semibold)
-        let folder = OverlayButton(image: symbol("folder", size: 12), target: self, action: #selector(openDownloads))
-        let done = OverlayButton(image: symbol("xmark", size: 11), target: self, action: #selector(closePanel))
-        folder.setAccessibilityLabel("Открыть папку загрузок")
-        folder.toolTip = "Открыть папку загрузок"
-        done.setAccessibilityLabel("Закрыть")
-        for button in [folder, done] {
+        appearance = NSAppearance(named: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            ? .accessibilityHighContrastDarkAqua : .darkAqua)
+        func iconButton(_ name: String, _ help: String, _ action: Selector) -> OverlayButton {
+            let button = OverlayButton(image: symbol(name, size: 13), target: self, action: action)
+            button.setAccessibilityLabel(help)
+            button.toolTip = help
             button.isBordered = false
-            button.contentTintColor = .white.withAlphaComponent(0.7)
-            button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            button.contentTintColor = .white.withAlphaComponent(0.85)
+            button.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            return button
         }
-        let header = stack([title, NSView(), folder, done], spacing: 6)
-        header.heightAnchor.constraint(equalToConstant: 24).isActive = true
-
+        let title = label("Файлы", size: 15, weight: .semibold)
+        let add = iconButton("plus", "Добавить файлы…", #selector(choose))
+        let folder = iconButton("folder", "Открыть папку загрузок", #selector(openDownloads))
+        let done = iconButton("xmark", "Закрыть полку", #selector(closePanel))
+        let header = stack([title, count, NSView(), add, folder, done], spacing: 6)
+        header.heightAnchor.constraint(equalToConstant: 28).isActive = true
         downloads.orientation = .vertical
         downloads.alignment = .leading
         downloads.spacing = 0
-        shelf.isHidden = true
         shelf.dragChanged = { [weak self] in self?.dragChanged?($0) }
+        shelf.selectionChanged = { [weak self] in self?.updateSelection() }
         shelfHeight.isActive = true
-        selectAll.toolTip = "Выделить все файлы для перетаскивания"
-        clear.toolTip = "Убрать все файлы из чёлки"
-        fileLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let footer = stack([fileLabel, NSView(), selectAll, clear, airDrop], spacing: 6)
-        footer.heightAnchor.constraint(equalToConstant: 20).isActive = true
-
-        let items = NSStackView(views: [header, shelf, downloads, footer])
+        selectAll.toolTip = "Выделить все файлы"
+        remove.toolTip = "Убрать выбранные ссылки с полки"
+        remove.setAccessibilityLabel("Убрать выбранные файлы с полки")
+        for button in [selectAll, remove, airDrop] {
+            button.controlSize = .small
+            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        }
+        footer = stack([selectAll, NSView(), remove, airDrop], spacing: 6)
+        footer.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        status.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        status.alignment = .center
+        let rows = [header, shelf, downloads, status, footer]
+        let items = NSStackView(views: rows)
         items.orientation = .vertical
         items.alignment = .centerX
         items.spacing = 8
-        for item in [header, shelf, downloads, footer] {
-            item.widthAnchor.constraint(equalTo: items.widthAnchor).isActive = true
-        }
+        for item in rows { item.widthAnchor.constraint(equalTo: items.widthAnchor).isActive = true }
         pin(items)
+        update(TransferState())
     }
 
     required init?(coder: NSCoder) { nil }
 
     func update(_ next: TransferState) {
-        if downloads.arrangedSubviews.isEmpty || state.monitoring != next.monitoring || state.downloads != next.downloads {
+        if state.monitoring != next.monitoring || state.downloads != next.downloads || state.files.isEmpty != next.files.isEmpty {
             for row in downloads.arrangedSubviews { row.removeFromSuperview() }
-            if next.monitoring != .watching {
-                let title = next.monitoring == .unavailable ? "Повторить подключение загрузок" : "Отслеживать загрузки"
-                addDownloadRow(OverlayButton(title: title, target: self, action: #selector(startMonitoring)))
-            } else if next.downloads.isEmpty {
-                addDownloadRow(label("Нет активных загрузок", size: 12, muted: true))
-            } else {
+            if next.monitoring == .unavailable {
+                addDownloadRow(OverlayButton(title: "Повторить подключение загрузок", target: self, action: #selector(startMonitoring)))
+            } else if next.monitoring == .watching {
+                if next.downloads.isEmpty && next.files.isEmpty {
+                    addDownloadRow(label("Нет активных загрузок", size: 12, muted: true))
+                }
                 for download in next.downloads.prefix(3) {
                     let name = label(download.name, size: 12, weight: .medium)
+                    name.toolTip = download.name
                     name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                     let size = download.bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Загружается…"
                     let amount = label(size, size: 11, muted: true)
@@ -1222,44 +1414,70 @@ private final class TransferView: NSView {
             downloadRows = downloads.arrangedSubviews.count
         }
         state = next
+        downloads.isHidden = downloadRows == 0
         shelf.updateFiles(next.files)
         shelfHeight.constant = shelf.visibleHeight
-        shelf.isHidden = state.files.isEmpty
-        airDrop.isHidden = state.files.isEmpty
-        clear.isHidden = state.files.isEmpty
-        selectAll.isHidden = state.files.count < 2
-        updateFileLabel()
+        shelf.isHidden = next.files.isEmpty
+        footer.isHidden = next.files.isEmpty
+        status.isHidden = !next.files.isEmpty && next.feedback == nil
+        updateSelection()
+        updateStatus()
     }
 
-    var acceptsDrops = true {
-        didSet { updateFileLabel() }
+    private func updateSelection() {
+        let n = shelf.selectedFiles.count
+        let total = state.files.count
+        count.stringValue = n > 0 ? "\(n) из \(total)" : "\(total) / \(TransferState.capacity)"
+        count.setAccessibilityLabel(n > 0 ? "Выбрано \(n) из \(total)" : "Свободных мест — \(state.available)")
+        count.toolTip = "Свободных мест — \(state.available)"
+        remove.isEnabled = n > 0
+        airDrop.isEnabled = n > 0
+        airDrop.title = n == 0 ? "AirDrop" : "AirDrop · \(n)"
+        airDrop.toolTip = n == 0 ? "Сначала выбери файлы" : "Передать выбранные файлы"
+        selectAll.isEnabled = n < total
     }
 
-    private func updateFileLabel() {
-        let empty = acceptsDrops ? "Перетащи сюда файлы" : "Добавь файлы через меню"
-        fileLabel.stringValue = state.files.isEmpty ? empty : "Файлов — \(state.files.count)"
+    private func updateStatus() {
+        status.stringValue = state.feedback ?? (acceptsDrops ? "Перетащи файл сюда или нажми ＋" : "Нажми ＋, чтобы добавить файл")
+        status.toolTip = status.stringValue
     }
 
     private func addDownloadRow(_ row: NSView) {
         downloads.addArrangedSubview(row)
-        row.heightAnchor.constraint(equalToConstant: 21).isActive = true
+        row.heightAnchor.constraint(equalToConstant: 24).isActive = true
         row.widthAnchor.constraint(equalTo: downloads.widthAnchor).isActive = true
     }
 
     @objc private func closePanel() { close?() }
+    @objc private func choose() { addFiles?() }
     @objc private func startMonitoring() { enableDownloads?() }
     @objc private func selectAllFiles() { shelf.selectAllFiles() }
-    @objc private func discardFiles() { clearFiles?() }
+    @objc func discardFiles() {
+        let selected = Set(shelf.selectedFiles)
+        if !selected.isEmpty { removeFiles?(selected) }
+    }
     @objc private func openDownloads() { NSWorkspace.shared.open(DownloadWatcher.folder) }
 
-    @objc private func shareFiles() {
-        guard !state.files.isEmpty, let service = NSSharingService(named: .sendViaAirDrop),
-              service.canPerform(withItems: state.files) else {
-            fileLabel.stringValue = "AirDrop сейчас недоступен"
-            return
+    var shareUnavailable: (() -> Void)?
+    var share: ([URL]) -> Bool = { items in
+        guard let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: items) else {
+            return false
         }
-        service.perform(withItems: state.files)
+        service.perform(withItems: items)
+        return true
     }
+
+    @objc func shareFiles() {
+        let items = shelf.selectedFiles
+        guard !items.isEmpty else { return }
+        if !share(items) { shareUnavailable?() }
+    }
+}
+
+struct ShelfBookmark {
+    var selection: Set<URL> = []
+    var first: URL?
+    var offset: CGFloat = 0
 }
 
 // Standard file URLs in a native drag session also support Finder and third-party drop targets.
@@ -1292,6 +1510,7 @@ final class FileShelfView: NSScrollView, NSTableViewDataSource, NSTableViewDeleg
         table.backgroundColor = .clear
         table.rowHeight = Self.rowHeight
         table.intercellSpacing = CGSize(width: 0, height: Self.rowPitch - Self.rowHeight)
+        table.selectionHighlightStyle = .none
         table.verticalMotionCanBeginDrag = true
         table.allowsMultipleSelection = true
         table.allowsEmptySelection = true
@@ -1310,15 +1529,51 @@ final class FileShelfView: NSScrollView, NSTableViewDataSource, NSTableViewDeleg
 
     required init?(coder: NSCoder) { nil }
 
+    var selectionChanged: (() -> Void)?
+    var selectedFiles: [URL] {
+        table.selectedRowIndexes.compactMap { files.indices.contains($0) ? files[$0] : nil }
+    }
+    var bookmark: ShelfBookmark {
+        let row = table.rows(in: table.visibleRect).location
+        var position = ShelfBookmark(selection: Set(selectedFiles))
+        if files.indices.contains(row) {
+            position.first = files[row]
+            position.offset = contentView.bounds.minY - table.rect(ofRow: row).minY
+        }
+        return position
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        table.enumerateAvailableRowViews { row, index in
+            (row.view(atColumn: 0) as? FileShelfCell)?.setSelected(self.table.isRowSelected(index))
+        }
+        selectionChanged?()
+    }
+
+    func restore(_ mark: ShelfBookmark) {
+        let rows = IndexSet(files.indices.filter { mark.selection.contains(files[$0]) })
+        table.selectRowIndexes(rows, byExtendingSelection: false)
+        restoreScroll(mark)
+        selectionChanged?()
+    }
+
+    func restoreScroll(_ mark: ShelfBookmark) {
+        if let first = mark.first, let row = files.firstIndex(of: first) {
+            let y = table.rect(ofRow: row).minY + mark.offset
+            let target = contentView.constrainBoundsRect(CGRect(origin: NSPoint(x: 0, y: y), size: contentView.bounds.size))
+            contentView.scroll(to: target.origin)
+            reflectScrolledClipView(contentView)
+        }
+    }
+
     func updateFiles(_ next: [URL]) {
         guard files != next else { return }
-        let selected = Set(table.selectedRowIndexes.compactMap { files.indices.contains($0) ? files[$0] : nil })
-        let newestChanged = files.first != next.first
+        var mark = bookmark
+        if next.first != files.first { mark.first = next.first; mark.offset = 0 }
         files = next
         table.reloadData()
-        table.selectRowIndexes(IndexSet(files.indices.filter { selected.contains(files[$0]) }), byExtendingSelection: false)
         hasVerticalScroller = files.count > Self.maxVisibleRows
-        if newestChanged && !files.isEmpty { table.scrollRowToVisible(0) }
+        restore(mark)
     }
 
     func selectAllFiles() { table.selectRowIndexes(IndexSet(files.indices), byExtendingSelection: false) }
@@ -1331,6 +1586,7 @@ final class FileShelfView: NSScrollView, NSTableViewDataSource, NSTableViewDeleg
         let cell = tableView.makeView(withIdentifier: id, owner: self) as? FileShelfCell ?? FileShelfCell()
         cell.identifier = id
         cell.update(files[row])
+        cell.setSelected(tableView.isRowSelected(row))
         return cell
     }
 
@@ -1387,6 +1643,16 @@ private final class FileShelfCell: NSTableCellView {
 
     required init?(coder: NSCoder) { nil }
 
+    func setSelected(_ selected: Bool) {
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        layer?.backgroundColor = (selected ? NSColor(srgbRed: 0.05, green: 0.28, blue: 0.52, alpha: 1)
+                                            : NSColor.white.withAlphaComponent(0.07)).cgColor
+        layer?.borderColor = (contrast ? NSColor.white : NSColor.systemCyan).cgColor
+        layer?.borderWidth = selected ? (contrast ? 2 : 1) : 0
+        grip.image = symbol(selected ? "checkmark" : "line.3.horizontal", size: selected ? 12 : 10)
+        grip.contentTintColor = .white.withAlphaComponent(selected ? 1 : 0.55)
+    }
+
     func update(_ url: URL) {
         name.stringValue = url.lastPathComponent
         toolTip = url.lastPathComponent
@@ -1412,7 +1678,9 @@ private final class InboxCards: NSStackView, NSTableViewDataSource, NSTableViewD
     private var pendingVerticalDelta: CGFloat = 0
     var visibleRows = 7 { didSet { updateHeight() } }
 
-    var isHandlingGesture: Bool { swipe.isTracking }
+    var dismissNotice: ((UUID) -> Void)?
+    var requestAccess: (() -> Void)?
+    var isHandlingGesture: Bool { swipe.isTracking && !swipe.isClosing }
     var hasNotices: Bool { !notices.isEmpty }
     var windowHeight: CGFloat { 56 + listHeight }
     private var listHeight: CGFloat {
@@ -1427,6 +1695,13 @@ private final class InboxCards: NSStackView, NSTableViewDataSource, NSTableViewD
         orientation = .vertical
         alignment = .centerX
         addArrangedSubview(empty)
+        let access = OverlayButton(title: "Разрешить доступ к уведомлениям…", target: self, action: #selector(accessSettings))
+        access.controlSize = .small
+        access.appearance = NSAppearance(named: .darkAqua)
+        access.isHidden = true
+        access.heightAnchor.constraint(equalToConstant: Self.emptyHeight).isActive = true
+        accessButton = access
+        addArrangedSubview(access)
         empty.heightAnchor.constraint(equalToConstant: Self.emptyHeight).isActive = true
 
         let column = NSTableColumn(identifier: Self.cellID)
@@ -1456,8 +1731,13 @@ private final class InboxCards: NSStackView, NSTableViewDataSource, NSTableViewD
 
     required init?(coder: NSCoder) { nil }
 
+    private weak var accessButton: NSButton?
+    @objc private func accessSettings() { requestAccess?() }
+
     private func updateHeight() {
-        empty.isHidden = !notices.isEmpty
+        let needsAccess = notices.isEmpty && !AXIsProcessTrusted()
+        accessButton?.isHidden = !needsAccess
+        empty.isHidden = !notices.isEmpty || needsAccess
         scroll.isHidden = notices.isEmpty
         scrollHeight.constant = notices.isEmpty ? 0 : listHeight
         scroll.hasVerticalScroller = notices.count > visibleRows
@@ -1516,8 +1796,12 @@ private final class InboxCards: NSStackView, NSTableViewDataSource, NSTableViewD
             guard let self, !isHandlingGesture else { return }
             openApplication(url)
         }
+        cell.remove = { [weak self] id in
+            guard let self, !isHandlingGesture else { return }
+            dismissNotice?(id)
+        }
         if incoming.remove(notice.id) != nil && row < visibleRows {
-            cell.card?.reveal(delay: opening ? 0.14 + Double(row) * 0.045 : 0)
+            cell.card?.reveal(delay: opening ? 0.06 + Double(row) * 0.018 : 0)
         }
         return cell
     }
@@ -1632,16 +1916,40 @@ private final class InboxDeparture: NSView {
 
 private final class InboxCell: NSTableCellView {
     private(set) var card: NotificationRow?
+    var remove: ((UUID) -> Void)?
+    private lazy var closeButton: OverlayButton = {
+        let button = OverlayButton(image: symbol("xmark", size: 10), target: self, action: #selector(removeRow))
+        button.isBordered = false
+        button.contentTintColor = .white.withAlphaComponent(0.72)
+        button.toolTip = "Убрать уведомление"
+        button.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(button)
+        NSLayoutConstraint.activate([
+            button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            button.centerYAnchor.constraint(equalTo: centerYAnchor),
+            button.widthAnchor.constraint(equalToConstant: 28),
+            button.heightAnchor.constraint(equalToConstant: 28)
+        ])
+        return button
+    }()
+
+    @objc private func removeRow() {
+        guard let card, !card.isDismissing else { return }
+        remove?(card.id)
+    }
 
     func fill(with notice: NotchNotification, openApplication: @escaping (URL) -> Void) {
         if card?.id == notice.id { return }
         detachCard()
         let card = NotificationRow(notice, grouped: true, openApplication: openApplication)
-        pin(card, horizontal: 1)
+        pin(card, horizontal: 1, below: closeButton)
         self.card = card
+        closeButton.setAccessibilityLabel("Убрать уведомление «\(notice.title)»")
+        closeButton.isHidden = false
     }
 
     func detachCard() {
+        if card != nil { closeButton.isHidden = true }
         card?.removeFromSuperview()
         card = nil
     }
@@ -1697,12 +2005,12 @@ private final class NotificationRow: NSView {
             }
         }
 
-        let title = label(notice.title, size: 12, weight: .semibold)
+        let title = label(notice.title, size: 13, weight: .semibold)
         var labels = [title]
         if !notice.source.isEmpty && notice.source != "Уведомление" {
-            labels.insert(label(notice.source, size: 10, weight: .medium, muted: true), at: 0)
+            labels.insert(label(notice.source, size: 11, weight: .medium, muted: true), at: 0)
         }
-        if !notice.body.isEmpty { labels.append(label(notice.body, size: 11, muted: true)) }
+        if !notice.body.isEmpty { labels.append(label(notice.body, size: 12, muted: true)) }
         let lines = NSStackView(views: labels)
         lines.orientation = .vertical
         lines.alignment = .leading
@@ -1720,7 +2028,7 @@ private final class NotificationRow: NSView {
             tile.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
             tile.centerYAnchor.constraint(equalTo: centerYAnchor),
             lines.leadingAnchor.constraint(equalTo: tile.trailingAnchor, constant: 10),
-            lines.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
+            lines.trailingAnchor.constraint(equalTo: trailingAnchor, constant: grouped ? -34 : -inset),
             lines.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
@@ -1859,7 +2167,7 @@ private func label(
 ) -> NSTextField {
     let label = NSTextField(labelWithString: title)
     label.font = .systemFont(ofSize: size, weight: weight)
-    label.textColor = muted ? NSColor.white.withAlphaComponent(0.64) : .white
+    label.textColor = muted ? NSColor.white.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.86 : 0.68) : .white
     label.lineBreakMode = .byTruncatingTail
     label.maximumNumberOfLines = 1
     return label
@@ -1875,9 +2183,9 @@ private func stack(_ views: [NSView], spacing: CGFloat) -> NSStackView {
 }
 
 private extension NSView {
-    func pin(_ view: NSView, vertical: CGFloat = 0, horizontal: CGFloat = 0) {
+    func pin(_ view: NSView, vertical: CGFloat = 0, horizontal: CGFloat = 0, below: NSView? = nil) {
         view.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(view)
+        addSubview(view, positioned: below == nil ? .above : .below, relativeTo: below)
         NSLayoutConstraint.activate([
             view.leadingAnchor.constraint(equalTo: leadingAnchor, constant: horizontal),
             view.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -horizontal),
@@ -1885,4 +2193,13 @@ private extension NSView {
             view.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -vertical)
         ])
     }
+}
+
+
+@MainActor
+func announce(_ message: String, in window: NSWindow?) {
+    guard let window else { return }
+    NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
+        .announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue
+    ])
 }

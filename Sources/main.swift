@@ -23,6 +23,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let downloadsPreference = "WatchDownloadsFolder"
     private let fileDropsPreference = "AcceptFileDrops"
     private var fileDropsItem: NSMenuItem?
+    private var privateItem: NSMenuItem?
+    private var clearShelfItem: NSMenuItem?
+    private var accessItem: NSMenuItem?
+    private let privatePreference = "HidePreviewDetails"
+    private var fileFeedbackTask: Task<Void, Never>?
+    private var needsFocus = false
     private var dropHandler: ((NSPasteboard) -> Bool)? {
         guard defaults.bool(forKey: fileDropsPreference) else { return nil }
         return { [weak self] in self?.shelfReceiver.accept($0) ?? false }
@@ -89,7 +95,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         keyboardLayout.statusChanged = { [weak self] in self?.updateKeyboardLayoutMenu() }
         let notch = InteractiveNotch()
         notch.openInbox = { [weak self] in self?.openInbox() }
-        shelfReceiver.deliver = { [weak self] in self?.stageFiles($0) }
+        activity.privatePreviews = defaults.bool(forKey: privatePreference)
+        shelfReceiver.deliver = { [weak self] in self?.stageFiles($0, offered: $1) }
+        shelfReceiver.available = { [weak self] in self?.activity.transfers.available ?? 0 }
+        shelfReceiver.feedback = { [weak self] in self?.showFileFeedback($0) }
+        notch.canAcceptFiles = { [weak self] in (self?.activity.transfers.available ?? 0) > 0 }
         notch.receiveDrop = dropHandler
         notch.dragHover = { [weak self] in self?.incomingDrag($0, target: .notch) }
         interactiveNotch = notch
@@ -225,6 +235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             swipeDiagnostic = nil
             swipeDiagnosticItem?.title = "Записать диагностику свайпа"
             scheduleExpiry(at: nil)
+            needsFocus = false
             activity.endFileDrag()
             activity.dismiss()
         }
@@ -372,6 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openControls() {
         trace("ui", "open music")
         hoverTask?.cancel()
+        needsFocus = true
         activity.openControls()
         playback.refresh()
         refreshPanel()
@@ -381,14 +393,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.command = { [weak self] in self?.playback.perform($0) }
         view.seek = { [weak self] in self?.playback.seek(to: $0, track: $1) ?? false }
         view.syncPosition = { [weak self] in self?.playback.refresh() }
-        view.scrubbingEnded = { [weak self] in
-            if self?.activity.isHoverOpen == true { self?.scheduleHover() }
-        }
+        view.scrubbingEnded = { [weak self] in self?.finishInput() }
         view.update(track: playback.track, message: playback.message, image: artwork, tint: artworkTint)
     }
 
+    private func finishInput() {
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshPanel()
+            self?.scheduleHover()
+        }
+    }
+
     private func refreshPanel() {
-        guard runningServices, !activity.isDraggingFiles, !interaction.receiving else { return }
+        guard runningServices, !activity.isDraggingFiles, !interaction.receiving,
+              panel?.isScrubbing != true, panel?.isHandlingInboxGesture != true else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let (presentation, expires) = activity.presentation(now: now)
         if let presentation {
@@ -415,6 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.refreshPanel()
                 }
                 panel.enableDownloads = { [weak self] in self?.startDownloads() }
+                panel.canAcceptFiles = { [weak self] in (self?.activity.transfers.available ?? 0) > 0 }
                 panel.receiveDrop = dropHandler
                 panel.dragHover = { [weak self] in self?.incomingDrag($0, target: .panel) }
                 panel.fileDragChanged = { [weak self, weak panel] dragging in
@@ -430,24 +449,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.scheduleHover()
                     }
                 }
-                panel.clearFiles = { [weak self] in
-                    trace("ui", "clear staged files")
-                    self?.shelfReceiver.reset()
-                    self?.shelfVisibleUntil = 0
-                    self?.activity.clearFiles()
+                panel.openTransfers = { [weak self] in self?.openTransfers() }
+                panel.requestAccess = { [weak self] in self?.requestAccess() }
+                panel.addFiles = { [weak self] in self?.chooseFiles() }
+                panel.fileError = { [weak self] in self?.showFileFeedback($0) }
+                panel.removeFiles = { [weak self] selected in
+                    self?.activity.removeFiles(selected)
                     self?.refreshPanel()
                 }
                 panel.hoverChanged = { [weak self] inside in
                     self?.overPanel = inside
                     if self?.activity.isHoverOpen == true { self?.scheduleHover() }
                 }
-                panel.inboxGestureEnded = { [weak self] in
-                    if self?.activity.isHoverOpen == true { self?.scheduleHover() }
-                }
+                panel.inboxGestureEnded = { [weak self] in self?.finishInput() }
                 panel.dismiss = { [weak self] in self?.hidePanel() }
                 self.panel = panel
             }
-            panel?.show(presentation)
+            if needsFocus && activity.wantsKeyboard { panel?.requestKeyboardFocus() }
+            needsFocus = false
+            panel?.show(presentation, keyboard: activity.wantsKeyboard)
         } else {
             panel?.hide()
         }
@@ -486,7 +506,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         awakeItem = addItem("Не гасить экран", action: #selector(toggleDisplayAwake), to: menu)
         awakeItem?.toolTip = "До отключения, блокировки экрана, сна или выхода из DisplayControl"
         menu.addItem(.separator())
-        mediaItem = addItem("Заменять плашку громкости и яркости", action: #selector(toggleMedia), to: menu)
+        addItem("Файлы и загрузки", action: #selector(openTransfers), to: menu)
+        addItem("Добавить файлы…", action: #selector(chooseFiles), to: menu)
+        clearShelfItem = addItem("Очистить полку", action: #selector(clearShelf), to: menu)
+        clearShelfItem?.toolTip = "Убрать все ссылки с полки. Оригиналы останутся на диске."
+        addItem("Музыка", action: #selector(openControls), to: menu)
+        addItem("Уведомления", action: #selector(openInbox), to: menu)
+        accessItem = addItem("Доступ к уведомлениям и медиаклавишам…", action: #selector(requestAccess), to: menu)
+        addItem("Скрыть панель", action: #selector(hidePanel), to: menu)
+        menu.addItem(.separator())
+
+        let settings = NSMenu(title: "Настройки")
+        settings.autoenablesItems = false
+        settings.addItem(submenuItem("Внешний вид", menu: makeAppearanceMenu()))
+        privateItem = addItem("Скрывать текст и имена файлов", action: #selector(togglePrivacy), to: settings)
+        privateItem?.toolTip = "При наведении и в баннерах показывать только счётчики. Клик раскрывает список."
+        fileDropsItem = addItem("Принимать файлы перетаскиванием", action: #selector(toggleFileDrops), to: settings)
+        downloadsItem = addItem("Отслеживать загрузки", action: #selector(toggleDownloads), to: settings)
+        settings.addItem(.separator())
+        mediaItem = addItem("Заменять плашку громкости и яркости", action: #selector(toggleMedia), to: settings)
         let languageMenu = NSMenu(title: "Смена языка (Fn)")
         keyboardLayoutItem = addItem("Быстрая смена языка", action: #selector(toggleKeyboardLayout), to: languageMenu)
         let languageStatus = NSMenuItem(title: keyboardLayout.status, action: nil, keyEquivalent: "")
@@ -495,28 +533,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         languageMenu.addItem(.separator())
         addItem("Настройки клавиатуры…", action: #selector(openKeyboardSettings), to: languageMenu)
         addItem("Мониторинг ввода…", action: #selector(openInputMonitoring), to: languageMenu)
-        menu.addItem(submenuItem("Смена языка (Fn)", menu: languageMenu))
+        settings.addItem(submenuItem("Смена языка (Fn)", menu: languageMenu))
         updateKeyboardLayoutMenu()
-        inputAccessItem = addItem("Открыть «Мониторинг ввода»…", action: #selector(openInputMonitoring), to: menu)
+        inputAccessItem = addItem("Открыть «Мониторинг ввода»…", action: #selector(openInputMonitoring), to: settings)
         inputAccessItem?.isHidden = true
         if #available(macOS 27.3, *) {
-            addItem("System & App Protection Override…", action: #selector(requestAccess), to: menu)
+            addItem("System & App Protection Override…", action: #selector(requestAccess), to: settings)
         } else {
-            addItem("«Универсальный доступ»…", action: #selector(requestAccess), to: menu)
+            addItem("«Универсальный доступ»…", action: #selector(requestAccess), to: settings)
         }
+        menu.addItem(submenuItem("Настройки", menu: settings))
+
+        let diagnostics = NSMenu(title: "Диагностика")
+        addItem("Показать тестовое уведомление", action: #selector(showPreview), to: diagnostics)
+        addItem("Открыть папку логов…", action: #selector(openLogs), to: diagnostics)
+        swipeDiagnosticItem = addItem("Записать диагностику свайпа", action: #selector(recordSwipeDiagnostic), to: diagnostics)
+        menu.addItem(submenuItem("Диагностика", menu: diagnostics))
         menu.addItem(.separator())
-        addItem("Музыка", action: #selector(openControls), to: menu)
-        addItem("Файлы и загрузки", action: #selector(openTransfers), to: menu)
-        addItem("Добавить файлы в чёлку…", action: #selector(chooseFiles), to: menu)
-        fileDropsItem = addItem("Принимать файлы перетаскиванием", action: #selector(toggleFileDrops), to: menu)
-        downloadsItem = addItem("Отслеживать загрузки", action: #selector(toggleDownloads), to: menu)
-        addItem("Уведомления", action: #selector(openInbox), to: menu)
-        addItem("Показать тестовое уведомление", action: #selector(showPreview), to: menu)
-        addItem("Скрыть панель", action: #selector(hidePanel), to: menu)
-        menu.addItem(submenuItem("Внешний вид", menu: makeAppearanceMenu()))
-        menu.addItem(.separator())
-        addItem("Открыть папку логов…", action: #selector(openLogs), to: menu)
-        swipeDiagnosticItem = addItem("Записать диагностику свайпа", action: #selector(recordSwipeDiagnostic), to: menu)
         addItem("Выйти из DisplayControl", action: #selector(quit), to: menu)
         item.menu = menu
         statusItem = item
@@ -600,6 +633,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         volumeNumberItem?.state = appearance.showVolumeNumber ? .on : .off
         brightnessNumberItem?.state = appearance.showBrightnessNumber ? .on : .off
         downloadsItem?.state = downloadWatcher == nil ? .off : .on
+        privateItem?.state = activity.privatePreviews ? .on : .off
+        clearShelfItem?.isHidden = activity.transfers.files.isEmpty
+        accessItem?.isHidden = AXIsProcessTrusted()
         fileDropsItem?.state = defaults.bool(forKey: fileDropsPreference) ? .on : .off
         for item in durationMenu?.items ?? [] {
             item.state = (item.representedObject as? String) == appearance.duration.rawValue ? .on : .off
@@ -682,6 +718,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openTransfers() {
         trace("ui", "open transfers")
         hoverTask?.cancel()
+        needsFocus = true
         activity.openTransfers()
         refreshPanel()
     }
@@ -700,18 +737,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, let picker else { return }
             self.filePicker = nil
             guard result == .OK, self.runningServices else { return }
+            self.needsFocus = true
             self.activity.openTransfers()
             self.stageFiles(picker.urls)
         }
     }
 
-    private func stageFiles(_ urls: [URL]) {
+    @objc private func togglePrivacy() {
+        activity.privatePreviews.toggle()
+        defaults.set(activity.privatePreviews, forKey: privatePreference)
+        refreshPanel()
+    }
+
+    @objc private func clearShelf() {
+        guard !activity.isDraggingFiles else { return }
+        shelfReceiver.reset()
+        fileFeedbackTask?.cancel()
+        shelfVisibleUntil = 0
+        activity.clearFiles()
+        panel?.forgetShelfSelection()
+        trace("ui", "clear staged files")
+        refreshPanel()
+    }
+
+    private func showFileFeedback(_ message: String) {
+        guard runningServices else { return }
+        activity.fileFeedback(message)
+        presentShelf()
+    }
+
+    private func stageFiles(_ urls: [URL], offered: Int? = nil) {
         guard !terminating, !urls.isEmpty else { return }
         hoverTask?.cancel()
-        activity.stageFiles(urls)
+        activity.stageFiles(urls, offered: offered)
         trace("files", "staged count=\(urls.count) total=\(activity.transfers.files.count)")
         guard runningServices else { return }
-        shelfVisibleUntil = ProcessInfo.processInfo.systemUptime + 1.5
+        presentShelf()
+    }
+
+    private func presentShelf() {
+        fileFeedbackTask?.cancel()
+        if activity.transfers.feedback != nil {
+            fileFeedbackTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                self?.activity.fileFeedback(nil)
+                self?.refreshPanel()
+            }
+        }
+        shelfVisibleUntil = ProcessInfo.processInfo.systemUptime + (activity.transfers.feedback == nil ? 1.5 : 4)
         activity.showStagedFiles()
         interactiveNotch?.refreshHoverLocation()
         refreshPanel()
@@ -794,6 +867,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !interaction.receiving else { return }
         trace("ui", "open inbox")
         hoverTask?.cancel()
+        needsFocus = true
         activity.openInbox()
         refreshPanel()
     }

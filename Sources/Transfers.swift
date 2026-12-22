@@ -11,7 +11,10 @@ struct TransferState: Equatable {
     enum Monitoring { case off, watching, unavailable }
     var monitoring = Monitoring.off
     var downloads: [PartialDownload] = []
+    static let capacity = 20
     var files: [URL] = []
+    var feedback: String?
+    var available: Int { max(0, Self.capacity - files.count) }
 }
 
 // The watcher and its timer live on a utility queue. Idle folders are event-driven.
@@ -139,20 +142,27 @@ enum DroppedFiles {
         return pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
     }
 
-    static func read(_ pasteboard: NSPasteboard) -> [URL] {
+    static func read(_ pasteboard: NSPasteboard) -> [URL] { batch(pasteboard).urls }
+
+    static func batch(_ pasteboard: NSPasteboard) -> (urls: [URL], offered: Int) {
         let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
-        var urls = (objects ?? []).compactMap { $0 as? URL }.filter(\.isFileURL)
+        let limit = TransferState.capacity
+        var offered = objects?.count ?? 0
+        var urls = (objects ?? []).prefix(limit).compactMap { $0 as? URL }.filter(\.isFileURL)
         if urls.isEmpty {
-            for item in (pasteboard.pasteboardItems ?? []).prefix(20) {
+            let items = pasteboard.pasteboardItems ?? []
+            offered = items.count
+            for item in items.prefix(limit) {
                 guard let string = item.string(forType: .fileURL) ?? item.string(forType: .URL),
                       let url = URL(string: string), url.isFileURL else { continue }
                 urls.append(url)
             }
         }
         if urls.isEmpty, let paths = pasteboard.propertyList(forType: filenames) as? [String] {
-            urls = paths.prefix(20).filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) }
+            offered = paths.count
+            urls = paths.prefix(limit).filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) }
         }
-        return urls.prefix(20).map(\.standardizedFileURL)
+        return (urls.map(\.standardizedFileURL), offered)
     }
 }
 
@@ -168,6 +178,7 @@ class FileDropView: NSView {
             }
         }
     }
+    var canAcceptFiles: (() -> Bool)?
     var dragHover: ((Bool) -> Void)?
     private var sequence: Int?
     private var supported = false
@@ -202,7 +213,7 @@ class FileDropView: NSView {
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         sequence = sender.draggingSequenceNumber
-        supported = receiveDrop != nil && !(sender.draggingSource is NSTableView) && DroppedFiles.supports(sender.draggingPasteboard)
+        supported = receiveDrop != nil && canAcceptFiles?() != false && !(sender.draggingSource is NSTableView) && DroppedFiles.supports(sender.draggingPasteboard)
         let op = draggingUpdated(sender)
         trace("files", "entered target=\(type(of: self)) id=\(sender.draggingSequenceNumber) supported=\(supported) mask=\(sender.draggingSourceOperationMask.rawValue) operation=\(op.rawValue)")
         return op
@@ -268,7 +279,17 @@ final class FileShelfReceiver {
         return queue
     }()
     private var generation = 0
-    var deliver: (([URL]) -> Void)?
+    var deliver: (([URL], Int) -> Void)?
+    var feedback: ((String) -> Void)?
+    var available: () -> Int = { TransferState.capacity }
+
+    private func report(_ message: String) {
+        let token = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.feedback?(message)
+        }
+    }
 
     func reset() { generation &+= 1 }
 
@@ -277,40 +298,54 @@ final class FileShelfReceiver {
     func accept(_ pasteboard: NSPasteboard) -> Bool {
         guard deliver != nil else { return false }
         let token = generation
-        let urls = DroppedFiles.read(pasteboard)
+        let room = available()
+        guard room > 0 else {
+            report("Полка заполнена. Освободи место.")
+            return false
+        }
+        let (urls, offered) = DroppedFiles.batch(pasteboard)
         if !urls.isEmpty {
             // Snapshot the URLs while the pasteboard is valid, then return
             // control to the source before opening or relaying out a window.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == token else { return }
-                self.deliver?(urls)
+                self.deliver?(urls, offered)
             }
             return true
         }
         // Some apps only create the attachment after a successful drop.
         guard let receivers = pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver],
-              !receivers.isEmpty else { return false }
+              !receivers.isEmpty else {
+            report("Файл недоступен. Добавь его через меню.")
+            return false
+        }
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("DisplayControl-" + UUID().uuidString, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         } catch {
+            report("Не удалось сохранить вложение")
             trace("files", "temporary folder creation failed")
             return false
         }
-        trace("files", "receiving promised files count=\(min(20, receivers.count))")
-        for receiver in receivers.prefix(20) {
+        trace("files", "receiving promised files count=\(min(room, receivers.count))")
+        if receivers.count > room { report("Свободных мест — \(room) из \(receivers.count)") }
+        for receiver in receivers.prefix(room) {
             receiver.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: queue) { [weak self] url, error in
                 guard error == nil, url.isFileURL,
                       url.resolvingSymlinksInPath().deletingLastPathComponent().path == folder.resolvingSymlinksInPath().path,
                       FileManager.default.fileExists(atPath: url.path) else {
                     trace("files", "promised file unavailable")
+                    DispatchQueue.main.async {
+                        guard let self, self.generation == token else { return }
+                        self.feedback?("Вложение недоступно. Повтори перенос.")
+                    }
                     return
                 }
                 DispatchQueue.main.async {
                     guard let self, self.generation == token else { return }
-                    self.deliver?([url])
+                    self.deliver?([url], 1)
                 }
             }
         }

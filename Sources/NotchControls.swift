@@ -13,10 +13,12 @@ final class NotchControls: NSStackView {
     private let duration = NSTextField(labelWithString: "")
     private let timeline = NSStackView()
     private let scrubber = PlaybackSlider()
+    private lazy var access = OverlayButton(title: "Открыть настройки…", target: self, action: #selector(openAutomation))
     private var header: NSStackView?
     private var track: MusicTrack?
     private var scrubTrack: MusicTrack?
     private var pendingSeek: (position: TimeInterval, requestedAt: TimeInterval)?
+    private var missingRelease = false
     private var nextSync: TimeInterval = 0
     private var clock: Timer?
     private var toggle: NSButton?
@@ -26,7 +28,10 @@ final class NotchControls: NSStackView {
     var isScrubbing: Bool { scrubber.isScrubbing }
     var syncPosition: (() -> Void)?
 
-    var panelHeight: CGFloat { 70 + (transport.isHidden ? 0 : 38) + (timeline.isHidden ? 0 : 30) }
+    var panelHeight: CGFloat {
+        let lines = ceil(title.intrinsicContentSize.height + artist.intrinsicContentSize.height) + 2
+        return 24 + max(46, lines) + (transport.isHidden ? 0 : 38) + (timeline.isHidden ? 0 : 30) + (access.isHidden ? 0 : 36)
+    }
 
     init() {
         super.init(frame: .zero)
@@ -74,6 +79,7 @@ final class NotchControls: NSStackView {
         scrubber.setAccessibilityLabel("Позиция в треке")
         scrubber.onStart = { [weak self] in
             guard let self else { return }
+            missingRelease = false
             scrubTrack = track
         }
         scrubber.onEnd = { [weak self] in self?.finishScrubbing() }
@@ -82,10 +88,13 @@ final class NotchControls: NSStackView {
         timeline.spacing = 8
         timeline.appearance = NSAppearance(named: .darkAqua)
         for label in [elapsed, duration] {
-            label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+            label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
             label.textColor = .white.withAlphaComponent(0.66)
-            label.setContentHuggingPriority(.required, for: .horizontal)
+            label.setContentCompressionResistancePriority(.required, for: .horizontal)
+            label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         }
+        scrubber.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        scrubber.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         duration.alignment = .right
         timeline.addArrangedSubview(elapsed)
         timeline.addArrangedSubview(scrubber)
@@ -93,8 +102,8 @@ final class NotchControls: NSStackView {
         addArrangedSubview(timeline)
         NSLayoutConstraint.activate([timeline.heightAnchor.constraint(equalToConstant: 22),
                                      timeline.widthAnchor.constraint(equalTo: widthAnchor),
-                                     elapsed.widthAnchor.constraint(equalToConstant: 36),
-                                     duration.widthAnchor.constraint(equalToConstant: 36)])
+                                     elapsed.widthAnchor.constraint(greaterThanOrEqualToConstant: 30),
+                                     duration.widthAnchor.constraint(greaterThanOrEqualToConstant: 30)])
         timeline.isHidden = true
         transport.spacing = 14
         for (i, glyph) in ["backward.fill", "play.fill", "forward.fill"].enumerated() {
@@ -112,10 +121,22 @@ final class NotchControls: NSStackView {
             if i == 1 { toggle = button }
         }
         addArrangedSubview(transport)
+        access.toolTip = "Разреши DisplayControl управлять плеером в разделе «Автоматизация»"
+        access.setAccessibilityHelp(access.toolTip)
+        access.appearance = NSAppearance(named: .darkAqua)
+        access.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        access.isHidden = true
+        addArrangedSubview(access)
 
     }
 
     required init?(coder: NSCoder) { nil }
+
+    @objc private func openAutomation() {
+        if let page = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+            NSWorkspace.shared.open(page)
+        }
+    }
 
     func animateAppearance() {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -123,7 +144,7 @@ final class NotchControls: NSStackView {
         for (index, row) in arrangedSubviews.filter({ !$0.isHidden }).enumerated() {
             row.wantsLayer = true
             guard let layer = row.layer else { continue }
-            let duration = reduce ? 0.15 : 0.31
+            let duration = reduce ? 0.14 : 0.23
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 0
             fade.toValue = 1
@@ -135,7 +156,7 @@ final class NotchControls: NSStackView {
             let group = CAAnimationGroup()
             group.animations = [fade, lift]
             group.duration = duration
-            group.beginTime = layer.convertTime(now, from: nil) + (reduce ? 0 : Double(index) * 0.045 + 0.10)
+            group.beginTime = layer.convertTime(now, from: nil) + (reduce ? 0 : Double(index) * 0.025 + 0.04)
             group.fillMode = .backwards
             group.timingFunction = CAMediaTimingFunction(name: .easeOut)
             layer.add(group, forKey: "playerEnter")
@@ -147,6 +168,11 @@ final class NotchControls: NSStackView {
         let newTrack = track.map { previous?.isSameTrack(as: $0) != true } ?? (previous != nil)
         let changedArtwork = track?.cover != previous?.cover
         let changedPlay = previous?.playing != track?.playing
+        if scrubber.isScrubbing && (newTrack || track?.timeline == nil) {
+            scrubber.cancelScrub()
+            scrubTrack = nil
+            scrubbingEnded?()
+        }
         self.track = track
         if newTrack || message != nil || (pendingSeek.map { (track?.timeline?.measuredAt ?? 0) >= $0.requestedAt } ?? false) {
             pendingSeek = nil
@@ -161,7 +187,9 @@ final class NotchControls: NSStackView {
         let subtitle = message ?? track?.artist ?? "Apple Music · Spotify"
         if title.stringValue != heading { title.stringValue = heading }
         if artist.stringValue != subtitle { artist.stringValue = subtitle }
-        artist.toolTip = message
+        title.toolTip = heading
+        artist.toolTip = subtitle
+        access.isHidden = message != MusicPlayback.accessMessage
         if newTrack || changedArtwork, window?.isVisible == true, previous != nil, let header { crossfade(header) }
         signal.isHidden = track == nil
         signal.update(playing: track?.playing == true, color: tint ?? .systemBlue)
@@ -205,6 +233,14 @@ final class NotchControls: NSStackView {
 
     @objc private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
+        // Give a queued mouseUp a chance to commit before cancelling a lost drag.
+        let released = scrubber.isScrubbing && NSEvent.pressedMouseButtons & 1 == 0
+        if released && missingRelease {
+            scrubber.cancelScrub()
+            scrubTrack = nil
+            scrubbingEnded?()
+        }
+        missingRelease = released
         guard let track, let timing = track.timeline, !scrubber.isScrubbing else { return }
         if let pendingSeek, now - pendingSeek.requestedAt > 2.5 { self.pendingSeek = nil }
         let position = pendingSeek?.position ?? timing.position(at: now, playing: track.playing)
@@ -212,6 +248,7 @@ final class NotchControls: NSStackView {
         let currentTime = Self.timeText(position), totalTime = Self.timeText(timing.duration)
         if elapsed.stringValue != currentTime { elapsed.stringValue = currentTime }
         if duration.stringValue != totalTime { duration.stringValue = totalTime }
+        scrubber.setAccessibilityValueDescription("\(currentTime) из \(totalTime)")
         if clock != nil, now >= nextSync {
             nextSync = now + 5
             syncPosition?()
@@ -220,7 +257,10 @@ final class NotchControls: NSStackView {
 
     @objc private func scrubberChanged() {
         if scrubber.isScrubbing {
-            if let timing = scrubTrack?.timeline { elapsed.stringValue = Self.timeText(scrubber.doubleValue * timing.duration) }
+            if let timing = scrubTrack?.timeline {
+                elapsed.stringValue = Self.timeText(scrubber.doubleValue * timing.duration)
+                scrubber.setAccessibilityValueDescription("\(elapsed.stringValue) из \(duration.stringValue)")
+            }
         } else if let track, let timing = track.timeline {
             submitSeek(scrubber.doubleValue * timing.duration, in: track)
         }
@@ -296,7 +336,7 @@ private final class PlaybackSlider: NSSlider {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.white.withAlphaComponent(0.26).setFill()
+        NSColor.white.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.62 : 0.40).setFill()
         NSBezierPath(roundedRect: line, xRadius: 2, yRadius: 2).fill()
         let filled = CGRect(origin: line.origin, size: CGSize(width: line.width * doubleValue, height: line.height))
         NSColor.white.withAlphaComponent(0.92).setFill()
