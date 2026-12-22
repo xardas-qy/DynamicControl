@@ -98,6 +98,11 @@ final class NotchPanel: NSObject {
     private var transferView: TransferView?
     private weak var clearInboxButton: OverlayButton?
 
+    var beginAdjustment: ((LevelControl) -> ((Float) -> Bool)?)?
+    var holdsLevel: Bool {
+        guard presentation?.isMediaHUD == true, let indicator, window.isVisible else { return false }
+        return containsPointer || (indicator.isAdjusting && NSEvent.pressedMouseButtons & 1 != 0)
+    }
     var isScrubbing: Bool { controls?.isScrubbing == true }
     var isHandlingInboxGesture: Bool { inbox?.isHandlingGesture == true }
     var containsPointer: Bool { window.isVisible && window.frame.contains(NSEvent.mouseLocation) }
@@ -406,6 +411,7 @@ final class NotchPanel: NSObject {
 
     func hide() {
         guard presentation != nil else { return }
+        indicator?.cancelAdjustment()
         trace("panel", "hide \(windowState())")
         presentation = nil
         acceptsKeyboard = false
@@ -670,6 +676,7 @@ final class NotchPanel: NSObject {
         outgoingContent = nil
         controls?.stop()
         controls = nil
+        indicator?.cancelAdjustment()
         indicator = nil
         layoutHUD = nil
         swipeTimeout?.invalidate()
@@ -740,6 +747,7 @@ final class NotchPanel: NSObject {
             pendingBookmark = nil
         }
         transferView = nil
+        indicator?.cancelAdjustment()
         indicator = nil
         layoutHUD = nil
         let view: NSView
@@ -751,6 +759,11 @@ final class NotchPanel: NSObject {
             let style = appearanceOptions.indicatorStyle
             size = NSSize(width: LevelView.panelWidth(showsNumber: showsNumber, style: style), height: 39)
             let levelView = LevelView(level, showsNumber: showsNumber, style: style)
+            levelView.beginAdjustment = { [weak self, weak levelView] control in
+                guard let self, self.indicator === levelView, case .level(let current) = self.presentation,
+                      current.control == control else { return nil }
+                return beginAdjustment?(control)
+            }
             indicator = levelView
             view = levelView
             verticalInset = 8
@@ -1257,7 +1270,10 @@ final class KeyboardLayoutView: NSView {
     }
 }
 
-private final class LevelView: NSView {
+final class LevelView: NSView {
+    var beginAdjustment: ((LevelControl) -> ((Float) -> Bool)?)?
+    var isAdjusting: Bool { bar.isAdjusting }
+    func cancelAdjustment() { bar.cancelAdjustment() }
     private static let numberWidth: CGFloat = 56
     private static let spacing: CGFloat = 9
 
@@ -1282,8 +1298,12 @@ private final class LevelView: NSView {
         value.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         pin(stack([icon, bar, value], spacing: Self.spacing))
-        setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
+        icon.setAccessibilityElement(false)
+        value.setAccessibilityElement(false)
+        bar.beginAdjustment = { [weak self] in
+            guard let self, let control else { return nil }
+            return beginAdjustment?(control)
+        }
         update(level, showsNumber: showsNumber, style: style, animated: false)
     }
 
@@ -1296,22 +1316,129 @@ private final class LevelView: NSView {
         let tint = level.control == .brightness
             ? NSColor(srgbRed: 1, green: 0.79, blue: 0.44, alpha: 1)
             : NSColor(srgbRed: 0.55, green: 0.80, blue: 1, alpha: 1)
+        if control != level.control { bar.cancelAdjustment() }
         bar.setLevel(level.muted ? 0 : CGFloat(level.value), style: style, tint: tint,
-                     animated: animated && control == level.control)
+                     animated: animated && control == level.control && level.source != .pointer && !bar.isAdjusting)
         control = level.control
         value.stringValue = level.muted ? "Без звука" : "\(Int((level.value * 100).rounded()))%"
         value.isHidden = !showsNumber
-        setAccessibilityLabel("\(level.title), \(value.stringValue)")
+        bar.setAccessibilityLabel(level.title)
+        bar.setAccessibilityValueDescription(value.stringValue)
     }
 }
 
-private final class LevelBar: NSView {
+final class LevelBar: NSSlider {
+    var beginAdjustment: (() -> ((Float) -> Bool)?)?
+    private var adjust: ((Float) -> Bool)?
+    private var lastTarget: Float?
+    private let thumb = CALayer()
+    private var hovering = false
+    var isAdjusting: Bool { adjust != nil }
+
+    override var isFlipped: Bool { false }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 23) }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func draw(_ dirtyRect: NSRect) {} // Track, fill and thumb are layer-backed.
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+        fill.removeAnimation(forKey: "level")
+        updateThumb()
+    }
+    override func mouseExited(with event: NSEvent) { hovering = false; updateThumb() }
+
+    override func mouseDown(with event: NSEvent) {
+        cancelAdjustment()
+        guard let write = beginAdjustment?() else { return }
+        adjust = write
+        updateThumb()
+        updateDrag(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) { updateDrag(event) }
+
+    override func mouseUp(with event: NSEvent) {
+        updateDrag(event)
+        cancelAdjustment()
+    }
+
+    func cancelAdjustment() {
+        adjust = nil
+        lastTarget = nil
+        updateThumb()
+    }
+
+    @objc private func adjustFromAccessibility() {
+        guard let write = beginAdjustment?(), write(floatValue) else {
+            doubleValue = Double(fill.strokeEnd)
+            return
+        }
+    }
+
+    private func updateDrag(_ event: NSEvent) {
+        guard let adjust else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard let target = Self.target(at: point, in: bounds, style: style, previous: lastTarget, current: floatValue),
+              target != lastTarget else { return }
+        if adjust(target) { lastTarget = target }
+    }
+
+    static func target(at point: CGPoint, in bounds: CGRect, style: IndicatorStyle,
+                       previous: Float?, current: Float = 0) -> Float? {
+        guard point.x.isFinite, point.y.isFinite, bounds.width > 6, bounds.height > 0 else { return nil }
+        switch style {
+        case .bar:
+            return Float(min(1, max(0, (point.x - bounds.minX - 3) / (bounds.width - 6))))
+        case .ring:
+            let x = point.x - bounds.midX, y = point.y - bounds.midY
+            guard hypot(x, y) >= 3 else { return nil }
+            let angle = atan2(x, y) / (2 * .pi)
+            let value = Float(angle < 0 ? angle + 1 : angle)
+            // Do not jump between silence and full volume across twelve o'clock.
+            if let previous {
+                if previous - value > 0.5 { return 1 }
+                if value - previous > 0.5 { return 0 }
+            } else if value < 0.035 || value > 0.965 {
+                return current > 0.5 ? 1 : 0
+            }
+            return value
+        }
+    }
+
+    private func updateThumb() {
+        // Keep the handle and track on the same confirmed device sample.
+        let value = fill.strokeEnd
+        let diameter: CGFloat = style == .ring ? 6 : 10
+        let point: CGPoint
+        if style == .bar {
+            point = CGPoint(x: 3 + max(0, bounds.width - 6) * value, y: bounds.midY)
+        } else {
+            let angle = 2 * CGFloat.pi * value
+            let radius = max(0, (min(bounds.width, bounds.height) - 3) / 2)
+            point = CGPoint(x: bounds.midX + sin(angle) * radius, y: bounds.midY + cos(angle) * radius)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        thumb.isHidden = !hovering && !isAdjusting
+        thumb.bounds.size = CGSize(width: diameter, height: diameter)
+        thumb.cornerRadius = diameter / 2
+        thumb.position = point
+        CATransaction.commit()
+    }
+
     private let track = CAShapeLayer()
     private let fill = CAShapeLayer()
     private var style = IndicatorStyle.bar
 
     init() {
         super.init(frame: .zero)
+        minValue = 0
+        maxValue = 1
+        isContinuous = true
+        target = self
+        action = #selector(adjustFromAccessibility)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways],
+                                       owner: self, userInfo: nil))
         wantsLayer = true
         track.strokeColor = NSColor.white.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.58 : 0.38).cgColor
         for stroke in [track, fill] {
@@ -1320,6 +1447,9 @@ private final class LevelBar: NSView {
             layer?.addSublayer(stroke)
         }
         fill.strokeEnd = 0
+        thumb.backgroundColor = NSColor.white.cgColor
+        thumb.isHidden = true
+        layer?.addSublayer(thumb)
     }
 
     @available(*, unavailable)
@@ -1327,6 +1457,7 @@ private final class LevelBar: NSView {
 
     override func layout() {
         super.layout()
+        updateThumb()
         let path = CGMutablePath()
         let line: CGFloat = style == .ring ? 3 : 6
         if style == .ring {
@@ -1347,16 +1478,19 @@ private final class LevelBar: NSView {
     }
 
     func setLevel(_ value: CGFloat, style: IndicatorStyle, tint: NSColor, animated: Bool) {
-        if self.style != style { self.style = style; needsLayout = true }
+        if self.style != style { cancelAdjustment(); self.style = style; needsLayout = true }
         let target = min(1, max(0, value))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        doubleValue = Double(target)
         fill.strokeColor = tint.cgColor
+        let interpolate = animated && !hovering && !isAdjusting
+        if !interpolate { fill.removeAnimation(forKey: "level") }
         if target != fill.strokeEnd {
             let start = fill.presentation()?.strokeEnd ?? fill.strokeEnd
             fill.removeAnimation(forKey: "level")
             fill.strokeEnd = target
-            if animated, start != target {
+            if interpolate, start != target {
                 let animation = CABasicAnimation(keyPath: "strokeEnd")
                 animation.fromValue = start
                 animation.toValue = target
@@ -1365,6 +1499,7 @@ private final class LevelBar: NSView {
                 fill.add(animation, forKey: "level")
             }
         }
+        updateThumb()
         CATransaction.commit()
     }
 }

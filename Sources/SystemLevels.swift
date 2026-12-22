@@ -53,7 +53,12 @@ enum SystemVolume {
         return (volumeWritable, muteWritable)
     }
 
-    static func adjust(by delta: Float?, device: AudioObjectID, route: VolumeOutput,
+    static func current(on device: AudioObjectID, route: VolumeOutput) -> LevelIndicator? {
+        guard let (_, value) = volumeControl(on: device) else { return nil }
+        return route.indicator(level: value, muted: read(UInt32(0), from: device, address: mute) == 1)
+    }
+
+    static func adjust(by adjustment: LevelAdjustment?, device: AudioObjectID, route: VolumeOutput,
                        canWrite: () -> Bool) -> LevelIndicator? {
         // A slow driver may return after a lock, route change or watchdog timeout.
         // Never hold the buffer lock across a call to CoreAudio.
@@ -62,9 +67,9 @@ enum SystemVolume {
         let muteValue = read(UInt32(0), from: device, address: mute)
         let target: Float
         let muted: Bool
-        if let delta {
+        if let adjustment {
             guard let (address, current) = volumeControl(on: device), valid() else { return nil }
-            target = min(1, max(0, current + delta))
+            target = adjustment.target(from: current)
             guard target == current || write(target, to: device, at: address) else { return nil }
             if muteValue == 1 {
                 guard valid(), write(UInt32(0), to: device, at: mute) else { return nil }

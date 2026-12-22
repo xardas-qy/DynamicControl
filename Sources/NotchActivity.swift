@@ -56,7 +56,8 @@ struct NotchActivity {
         switch event {
         case .level(let indicator):
             keyboardLayout = nil
-            level = (indicator, now + levelDuration)
+            let duration = indicator.source == .menu ? max(3, levelDuration) : levelDuration
+            level = (indicator, now + duration)
         case .keyboardLayout(let change):
             level = nil
             keyboardLayout = (change, now + levelDuration)
@@ -184,6 +185,10 @@ struct NotchActivity {
         keyboardLayout = nil
         banner = nil
         downloadNoticeUntil = nil
+    }
+
+    mutating func holdLevel(until deadline: TimeInterval) {
+        if let level, level.expires < deadline { self.level?.expires = deadline }
     }
 
     mutating func keepVisible(until deadline: TimeInterval) -> Bool {

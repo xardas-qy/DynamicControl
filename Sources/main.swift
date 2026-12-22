@@ -408,6 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard runningServices, !activity.isDraggingFiles, !interaction.receiving,
               panel?.isScrubbing != true, panel?.isHandlingInboxGesture != true else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        if panel?.holdsLevel == true { activity.holdLevel(until: now + 0.65) }
         let (presentation, expires) = activity.presentation(now: now)
         if let presentation {
             if panel == nil {
@@ -425,6 +426,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 panel.openInbox = { [weak self] in self?.openInbox() }
                 panel.visibilityChanged = { [weak self] in self?.interactiveNotch?.setPanelVisible($0) }
                 panel.topBandChanged = { [weak self] in self?.interactiveNotch?.setExpandedBand($0) }
+                panel.beginAdjustment = { [weak self] control in
+                    guard let self, runningServices, !interaction.receiving else { return nil }
+                    return media.adjustment(for: control)
+                }
                 panel.controlsChanged = { [weak self] view in self?.configure(view) }
                 panel.removeNotice = { [weak self] id in trace("ui", "dismiss notification"); self?.activity.removeNotice(id); self?.refreshPanel() }
                 panel.clearNotices = { [weak self] in
@@ -506,6 +511,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         awakeItem = addItem("Не гасить экран", action: #selector(toggleDisplayAwake), to: menu)
         awakeItem?.toolTip = "До отключения, блокировки экрана, сна или выхода из DisplayControl"
         menu.addItem(.separator())
+        let adjustments = NSMenu(title: "Громкость и яркость")
+        addItem("Громкость", action: #selector(showVolume), to: adjustments)
+        addItem("Яркость", action: #selector(showBrightness), to: adjustments)
+        menu.addItem(submenuItem("Громкость и яркость", menu: adjustments))
         addItem("Файлы и загрузки", action: #selector(openTransfers), to: menu)
         addItem("Добавить файлы…", action: #selector(chooseFiles), to: menu)
         clearShelfItem = addItem("Очистить полку", action: #selector(clearShelf), to: menu)
@@ -666,6 +675,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let value = item.representedObject as? String, let duration = IndicatorDuration(rawValue: value) else { return }
         appearance.duration = duration
         saveAppearance()
+    }
+
+    @objc private func showVolume() { showLevel(.volume) }
+    @objc private func showBrightness() { showLevel(.brightness) }
+
+    private func showLevel(_ control: LevelControl) {
+        guard runningServices else { return }
+        media.show(control) { [weak self] event in self?.receive(event) }
     }
 
     @objc private func toggleMedia() {

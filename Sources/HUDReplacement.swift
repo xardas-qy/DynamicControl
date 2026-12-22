@@ -5,6 +5,7 @@ import os
 
 enum HUDKeyAction: Equatable, Sendable {
     case volume(Float), mute, brightness(Float)
+    case set(LevelControl, Float)
 
     struct Key: Sendable {
         let code: Int32
@@ -48,9 +49,9 @@ final class HUDCommandBuffer: Sendable {
 
         func supports(_ action: HUDKeyAction) -> Bool {
             switch action {
-            case .volume: volume
+            case .volume, .set(.volume, _): volume
             case .mute: mute
-            case .brightness: brightness
+            case .brightness, .set(.brightness, _): brightness
             }
         }
     }
@@ -100,13 +101,29 @@ final class HUDCommandBuffer: Sendable {
         case accepted, stopped, unsupported, queueFull, deviceBusy, contended
     }
 
-    func submit(_ action: HUDKeyAction, now: UInt64) -> Submission {
+    // A drag is bound to the device on which it began, including jack/route changes.
+    func revision(for control: LevelControl) -> UInt64? {
+        state.withLock {
+            guard !$0.stopped, $0.devices.supports(.set(control, 0)) else { return nil }
+            return control == .volume ? $0.audioRevision : $0.displayRevision
+        }
+    }
+
+    func submit(_ action: HUDKeyAction, now: UInt64, revision: UInt64? = nil) -> Submission {
         state.withLockIfAvailable { state in
             let oldest = state.processingSince ?? state.pending.first?.time ?? now
             guard !state.stopped else { return .stopped }
             guard state.devices.supports(action) else { return .unsupported }
-            guard state.pending.count < 8 else { return .queueFull }
             guard now &- oldest < Self.maxDelay else { return .deviceBusy }
+            if case .set(let control, let value) = action {
+                let current = control == .volume ? state.audioRevision : state.displayRevision
+                guard revision == current, (0...1).contains(value) else { return .unsupported }
+                // Keep only the newest consecutive pointer sample. Never skip over a key.
+                if case .set(let last, _) = state.pending.last?.action, last == control {
+                    state.pending.removeLast()
+                }
+            }
+            guard state.pending.count < 8 else { return .queueFull }
             state.pending.append(Entry(action: action, time: now))
             return .accepted
         } ?? .contended
@@ -161,7 +178,7 @@ final class HUDCommandBuffer: Sendable {
 
 final class HUDReplacement: @unchecked Sendable {
     static let systemMask = CGEventMask(1) << NSEvent.EventType.systemDefined.rawValue
-    private let runLoop = ServiceRunLoop(name: "DisplayControl media keys")
+    private let runLoop: ServiceRunLoop?
     private let queue: DispatchQueue
     private let buffer = HUDCommandBuffer()
     private let feedback: @Sendable (LevelIndicator) -> Void
@@ -178,11 +195,12 @@ final class HUDReplacement: @unchecked Sendable {
     private var audioDevice: AudioObjectID?
     private var audioRoute = VolumeOutput.speaker
     private lazy var brightness = DisplayBrightness()
-    private var ramp: (display: CGDirectDisplayID, value: Float, target: Float, ticks: Int, shown: Float?)?
+    private var ramp: (display: CGDirectDisplayID, value: Float, target: Float, ticks: Int, shown: Float?, direct: Bool)?
     private var brightnessTick: DispatchWorkItem?
 
-    init(queue: DispatchQueue, feedback: @escaping @Sendable (LevelIndicator) -> Void,
+    init(queue: DispatchQueue, keys: Bool = true, feedback: @escaping @Sendable (LevelIndicator) -> Void,
          started: @escaping @Sendable () -> Void, ended: @escaping @Sendable (String) -> Void) {
+        runLoop = keys ? ServiceRunLoop(name: "DisplayControl media keys") : nil
         self.queue = queue
         self.feedback = feedback
         self.started = started
@@ -206,7 +224,7 @@ final class HUDReplacement: @unchecked Sendable {
             trace("media", "initial device probe")
             updateAudio()
             updateBrightness()
-            runLoop.perform { [self] in installTap() }
+            runLoop?.perform { [self] in installTap() }
         }
     }
 
@@ -217,10 +235,43 @@ final class HUDReplacement: @unchecked Sendable {
         wake.cancel()
         audioChanged.cancel()
         displayChanged.cancel()
-        runLoop.finish { [self] in
+        runLoop?.finish { [self] in
             if let port { CFMachPortInvalidate(port) }
             port = nil
             trace("media", "input filter removed")
+        }
+    }
+
+    func adjustment(for control: LevelControl) -> ((Float) -> Bool)? {
+        guard let revision = buffer.revision(for: control) else { return nil }
+        return { [weak self] value in
+            guard let self else { return false }
+            let result = buffer.submit(.set(control, value), now: DispatchTime.now().uptimeNanoseconds, revision: revision)
+            guard result == .accepted else { return false }
+            wake.add(data: 1)
+            return true
+        }
+    }
+
+    // Reading the current level must never unmute audio or change the display.
+    func show(_ control: LevelControl, unavailable: @escaping @Sendable () -> Void) {
+        queue.async { [weak self] in
+            guard let self, beginDeviceWork() else { return }
+            defer { checkDeadline(completing: true) }
+            var level: LevelIndicator?
+            switch control {
+            case .volume:
+                if let audioDevice, SystemVolume.defaultDevice() == audioDevice {
+                    level = SystemVolume.current(on: audioDevice, route: audioRoute)
+                }
+            case .brightness:
+                if let (_, value) = brightness?.adjustableDisplay() {
+                    level = DisplayBrightness.indicator(ramp?.target ?? value)
+                }
+            }
+            guard var level, buffer.canWrite(.set(control, 0)) else { unavailable(); return }
+            level.source = .menu
+            feedback(level)
         }
     }
 
@@ -338,35 +389,41 @@ final class HUDReplacement: @unchecked Sendable {
     private func apply(_ action: HUDKeyAction) {
         guard !buffer.stopped else { return }
         switch action {
-        case .volume(let step):
-            adjustAudio(by: step)
-        case .mute:
-            adjustAudio(by: nil)
-        case .brightness(let step):
-            if var current = ramp {
-                current.target = min(1, max(0, current.target + step))
-                current.ticks = 6
-                ramp = current
-            } else {
-                guard let (display, value) = brightness?.adjustableDisplay() else {
-                    trace("media", "brightness failed: display unavailable; passing subsequent keys to macOS")
-                    buffer.setBrightness(false)
-                    return
-                }
-                ramp = (display, value, min(1, max(0, value + step)), 6, nil)
-                scheduleBrightnessTick(after: .now())
-            }
+        case .volume(let step): adjustAudio(.step(step), action: action)
+        case .mute: adjustAudio(nil, action: action)
+        case .set(.volume, let value): adjustAudio(.absolute(value), action: action)
+        case .brightness(let step): adjustBrightness(.step(step))
+        case .set(.brightness, let value): adjustBrightness(.absolute(value))
         }
     }
 
-    private func adjustAudio(by step: Float?) {
-        let action = step.map(HUDKeyAction.volume) ?? .mute
-        guard let audioDevice, let level = SystemVolume.adjust(by: step, device: audioDevice, route: audioRoute,
+    private func adjustBrightness(_ change: LevelAdjustment) {
+        // Keep key ramps smooth, but follow a drag within two display ticks.
+        let ticks = change.isAbsolute ? 2 : 6
+        if var current = ramp {
+            current.target = change.target(from: current.target)
+            current.ticks = ticks
+            current.direct = change.isAbsolute
+            ramp = current
+        } else {
+            guard let (display, value) = brightness?.adjustableDisplay() else {
+                trace("media", "brightness failed: display unavailable; passing subsequent keys to macOS")
+                buffer.setBrightness(false)
+                return
+            }
+            ramp = (display, value, change.target(from: value), ticks, nil, change.isAbsolute)
+            scheduleBrightnessTick(after: .now())
+        }
+    }
+
+    private func adjustAudio(_ change: LevelAdjustment?, action: HUDKeyAction) {
+        guard let audioDevice, var level = SystemVolume.adjust(by: change, device: audioDevice, route: audioRoute,
                                                               canWrite: { buffer.canWrite(action) }) else {
-            trace("media", "audio adjustment failed step=\(String(describing: step)); passing subsequent keys to macOS")
+            trace("media", "audio adjustment failed action=\(action); passing subsequent keys to macOS")
             buffer.setAudio(volume: false, mute: false)
             return
         }
+        if change?.isAbsolute == true { level.source = .pointer }
         trace("media", "audio adjustment result \(level.diagnosticSummary)")
         if buffer.canWrite(action) { feedback(level) }
     }
@@ -392,7 +449,8 @@ final class HUDReplacement: @unchecked Sendable {
         }
         guard buffer.canWrite(action) else { ramp = nil; return }
         if current.shown != current.target {
-            let level = DisplayBrightness.indicator(current.target)
+            var level = DisplayBrightness.indicator(current.target)
+            if current.direct { level.source = .pointer }
             trace("media", "brightness adjustment result \(level.diagnosticSummary)")
             feedback(level)
             current.shown = current.target

@@ -29,6 +29,7 @@ struct StabilityChecks {
         diagnosticLogging()
         try! logSafety()
         deviceCancellation()
+        pointerLevels()
         scanStorm()
         blockedService()
         hudReplacementInput()
@@ -364,6 +365,75 @@ struct StabilityChecks {
         precondition(done.wait(timeout: .now() + 3) == .success)
         precondition(fm.fileExists(atPath: folder.appendingPathComponent(prefix + "0004.log").path))
         print("Log rotation, permissions, symlink, hard link, FIFO, directory and integer overflow cases passed")
+    }
+
+    @MainActor
+    private static func pointerLevels() {
+        let bounds = CGRect(x: 0, y: 0, width: 106, height: 24)
+        func target(_ x: CGFloat, _ y: CGFloat = 12, _ style: IndicatorStyle = .bar, _ previous: Float? = nil) -> Float? {
+            LevelBar.target(at: CGPoint(x: x, y: y), in: bounds, style: style, previous: previous)
+        }
+        precondition(target(-50) == 0 && target(53) == 0.5 && target(200) == 1)
+        precondition(target(.nan) == nil && target(53, 12, .ring) == nil)
+        precondition(target(63, 12, .ring) == 0.25 && target(43, 12, .ring) == 0.75)
+        precondition(target(53, 2, .ring) == 0.5 && target(53, 22, .ring) == 0)
+        precondition(target(54, 22, .ring, 0.98) == 1 && target(52, 22, .ring, 0.02) == 0)
+        precondition(LevelBar.target(at: CGPoint(x: 52, y: 22), in: bounds, style: .ring, previous: nil) == 0)
+        precondition(LevelBar.target(at: CGPoint(x: 53, y: 22), in: bounds, style: .ring, previous: nil, current: 0.9) == 1)
+        precondition(LevelAdjustment.absolute(0.42).target(from: 0.9) == 0.42)
+        precondition(LevelAdjustment.step(0.1).target(from: 0.95) == 1)
+        let buffer = HUDCommandBuffer()
+        buffer.setAudio(volume: true, mute: true)
+        buffer.setBrightness(true)
+        let audio = buffer.revision(for: .volume)!
+        let display = buffer.revision(for: .brightness)!
+        for i in 0...1000 {
+            precondition(buffer.submit(.set(.volume, Float(i) / 1000), now: UInt64(i), revision: audio) == .accepted)
+        }
+        precondition(buffer.submit(.mute, now: 1001) == .accepted)
+        precondition(buffer.submit(.set(.volume, 0.1), now: 1002, revision: audio) == .accepted)
+        precondition(buffer.submit(.set(.brightness, 0.3), now: 1003, revision: display) == .accepted)
+        precondition(buffer.take()?.action == .set(.volume, 1))
+        precondition(buffer.take()?.action == .mute)
+        precondition(buffer.take()?.action == .set(.volume, 0.1))
+        precondition(buffer.take()?.action == .set(.brightness, 0.3) && buffer.take() == nil)
+        precondition(buffer.submit(.set(.brightness, .nan), now: 1004, revision: display) == .unsupported)
+        precondition(buffer.submit(.set(.volume, 0.8), now: 1005, revision: audio) == .accepted)
+        buffer.setAudio(volume: false, mute: false)
+        buffer.setAudio(volume: true, mute: true)
+        precondition(buffer.take() == nil && buffer.submit(.set(.volume, 0.9), now: 1006, revision: audio) == .unsupported)
+        buffer.setBrightness(false)
+        buffer.setBrightness(true)
+        precondition(buffer.submit(.set(.brightness, 1), now: 1007, revision: display) == .unsupported)
+        var activity = NotchActivity()
+        var level = DisplayBrightness.indicator(0.3)
+        level.source = .menu
+        activity.receive(.level(level), now: 0)
+        precondition(activity.presentation(now: 2).0 == .level(level))
+        activity.holdLevel(until: 5)
+        precondition(activity.presentation(now: 4).0 == .level(level) && activity.presentation(now: 6).0 == nil)
+        if CommandLine.arguments.contains("--appkit-events") {
+            let slider = LevelBar()
+            slider.frame = bounds
+            var received: [Float] = []
+            slider.beginAdjustment = { { received.append($0); return true } }
+            func mouse(_ type: NSEvent.EventType, _ x: CGFloat) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: 12), modifierFlags: [],
+                                   timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0,
+                                   clickCount: 1, pressure: 1)!
+            }
+            slider.mouseUp(with: mouse(.leftMouseUp, 3))
+            slider.mouseDown(with: mouse(.leftMouseDown, 53))
+            slider.mouseDragged(with: mouse(.leftMouseDragged, 103))
+            slider.mouseUp(with: mouse(.leftMouseUp, 103))
+            precondition(received == [0.5, 1] && !slider.isAdjusting)
+            slider.mouseDown(with: mouse(.leftMouseDown, 3))
+            slider.cancelAdjustment()
+            slider.mouseDragged(with: mouse(.leftMouseDragged, 103))
+            slider.mouseUp(with: mouse(.leftMouseUp, 103))
+            precondition(received == [0.5, 1, 0])
+        }
+        print("Pointer and ring levels, menu lifetime, coalescing, key order and stale drag rejection passed")
     }
 
     private static func deviceCancellation() {

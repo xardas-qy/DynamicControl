@@ -1,10 +1,28 @@
 import Foundation
 
-enum LevelControl {
+enum LevelControl: Sendable {
     case volume, brightness
 }
 
-struct LevelIndicator: Equatable {
+enum LevelAdjustment {
+    case step(Float), absolute(Float)
+
+    func target(from current: Float) -> Float {
+        switch self {
+        case .step(let delta): min(1, max(0, current + delta))
+        case .absolute(let value): min(1, max(0, value))
+        }
+    }
+
+    var isAbsolute: Bool {
+        if case .absolute = self { return true }
+        return false
+    }
+}
+
+struct LevelIndicator: Equatable, Sendable {
+    enum Source: Sendable { case key, pointer, menu }
+    var source: Source = .key
     let control: LevelControl
     let title: String
     let symbol: String

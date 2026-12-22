@@ -8,6 +8,7 @@ final class MediaControlsModule: NotchModule {
     private var outputMonitor: VolumeOutputMonitor?
     private var feedbackTask: Task<Void, Never>?
     private var generation = 0
+    private var manualOnly = false
     private(set) var isActive = false
     var failed: ((String) -> Void)?
 
@@ -25,11 +26,35 @@ final class MediaControlsModule: NotchModule {
         guard publish != nil else { return }
         guard AXIsProcessTrusted() else {
             trace("media", "accessibility permission missing")
-            if input != nil { disconnect() }
+            if input != nil && !manualOnly { disconnect() }
             return
         }
+        if manualOnly { disconnect() }
         guard input == nil else { return }
+        prepare(keys: true)
+    }
 
+    func adjustment(for control: LevelControl) -> ((Float) -> Bool)? {
+        input?.adjustment(for: control)
+    }
+
+    func show(_ control: LevelControl, publish: @escaping (NotchEvent) -> Void) {
+        if input == nil {
+            self.publish = publish
+            prepare(keys: false)
+        }
+        let version = generation
+        input?.show(control) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.generation == version else { return }
+                trace("media", "requested control unavailable: \(control)")
+                NSSound.beep()
+            }
+        }
+    }
+
+    private func prepare(keys: Bool) {
+        manualOnly = !keys
         let version = generation
         let (levels, feedback) = AsyncStream<LevelIndicator>.makeStream(bufferingPolicy: .bufferingNewest(1))
         feedbackTask = Task { [weak self] in
@@ -39,7 +64,7 @@ final class MediaControlsModule: NotchModule {
                 self.publish?(.level(level))
             }
         }
-        let next = HUDReplacement(queue: devices) { level in
+        let next = HUDReplacement(queue: devices, keys: keys) { level in
             if case .dropped = feedback.yield(level) {
                 trace("media", "coalesced stale UI feedback")
             }
@@ -53,7 +78,7 @@ final class MediaControlsModule: NotchModule {
             DispatchQueue.main.async {
                 guard let self, self.generation == version else { return }
                 self.stop()
-                self.failed?(message)
+                if keys { self.failed?(message) } else { NSSound.beep() }
             }
         }
         input = next
@@ -74,6 +99,7 @@ final class MediaControlsModule: NotchModule {
 
     private func disconnect() {
         generation += 1
+        manualOnly = false
         isActive = false
         input?.stop()
         input = nil
