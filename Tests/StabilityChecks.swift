@@ -212,6 +212,7 @@ struct StabilityChecks {
         print("Window replacement is limited during bursts of visibility failures")
     }
 
+    @MainActor
     private static func keyboardLayoutSwitching() {
         var tap = FnTap()
         precondition(!tap.release(at: 0, modifiersHeld: false))
@@ -244,6 +245,31 @@ struct StabilityChecks {
         var activity = NotchActivity()
         activity.openInbox()
         let change = KeyboardLayoutChange(previous: en, selected: ru)
+        let reverse = KeyboardLayoutChange(previous: ru, selected: en)
+        let hud = KeyboardLayoutView(change, animated: true)
+        hud.frame = NSRect(x: 0, y: 0, width: hud.panelWidth - 2 * KeyboardLayoutView.inset, height: 25)
+        hud.layoutSubtreeIfNeeded()
+        let row = hud.subviews.first as! NSStackView
+        let left = row.arrangedSubviews[1], right = row.arrangedSubviews[3]
+        let distance = right.frame.midX - left.frame.midX
+        precondition(hud.panelWidth == 166 && distance > 0 && left.frame.midY == right.frame.midY)
+        for index in 0..<20 {
+            let swap = index.isMultiple(of: 2) ? reverse : change
+            hud.update(swap, animated: true)
+            precondition(hud.panelWidth == 166 && hud.accessibilityLabel() == "Раскладка \(swap.selected.abbreviation)")
+            for (slot, start) in [(left, distance), (right, -distance)] {
+                let group = slot.layer?.animation(forKey: "layoutSwap") as? CAAnimationGroup
+                let move = group?.animations?.first as? CABasicAnimation
+                precondition(move?.keyPath == "transform.translation.x")
+                precondition((move?.fromValue as? NSNumber)?.doubleValue == start)
+                precondition((move?.toValue as? NSNumber)?.doubleValue == 0)
+            }
+        }
+        hud.update(reverse, animated: false)
+        precondition(left.layer?.animation(forKey: "layoutSwap") == nil && right.layer?.animation(forKey: "layoutSwap") == nil)
+        let third = KeyboardLayout(id: "third", abbreviation: "РУС")
+        hud.update(KeyboardLayoutChange(previous: en, selected: third), animated: false)
+        precondition(hud.panelWidth >= 166 && hud.accessibilityLabel() == "Раскладка РУС")
         activity.receive(.keyboardLayout(change), now: 1)
         precondition(activity.presentation(now: 1).0 == .keyboardLayout(change))
         precondition(!NotchPresentation.keyboardLayout(change).isMediaHUD)

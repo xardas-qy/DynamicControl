@@ -49,6 +49,7 @@ final class NotchPanel: NSObject {
     private var presentation: NotchPresentation?
     private var size = NSSize.zero
     private var indicator: LevelView?
+    private var layoutHUD: KeyboardLayoutView?
     private var content: NotchContent?
     private var contentHeight: NSLayoutConstraint?
     private var contentWidth: NSLayoutConstraint?
@@ -599,7 +600,7 @@ final class NotchPanel: NSObject {
         chrome.fade(from: opacityFrom, to: opacityTo, duration: reduce ? duration : 0)
         publishTopBand(path: finalPath, frames: frames, canvas: canvas, duration: duration,
                        opacityFrom: opacityFrom, opacityTo: opacityTo)
-        let enterShift: CGFloat = reduce ? 0 : (opening ? 9 : 5)
+        let enterShift: CGFloat = reduce || layoutHUD != nil ? 0 : (opening ? 9 : 5)
         content?.animate(visible: show, shift: enterShift, duration: duration, delay: moves && show ? duration * 0.16 : 0)
         outgoingContent?.animate(visible: false, shift: reduce ? 0 : 4, duration: duration * 0.55, delay: 0)
         CATransaction.commit()
@@ -670,6 +671,7 @@ final class NotchPanel: NSObject {
         controls?.stop()
         controls = nil
         indicator = nil
+        layoutHUD = nil
         swipeTimeout?.invalidate()
         swipeTimeout = nil
         inbox = nil
@@ -690,6 +692,14 @@ final class NotchPanel: NSObject {
 
     private func updateContent(_ presentation: NotchPresentation) -> Bool {
         feedback.isHidden = true
+        if case .keyboardLayout(let change) = presentation, let layoutHUD {
+            layoutHUD.update(change, animated: !reducedMotion)
+            let width = layoutHUD.panelWidth
+            guard size.width != width else { return false }
+            size.width = width
+            contentWidth?.constant = width
+            return true
+        }
         if case .transfers(let state) = presentation, let transferView {
             transferView.update(state)
             let height = transferView.panelHeight
@@ -731,6 +741,7 @@ final class NotchPanel: NSObject {
         }
         transferView = nil
         indicator = nil
+        layoutHUD = nil
         let view: NSView
         let verticalInset: CGFloat
         var horizontalInset: CGFloat = 18
@@ -744,11 +755,12 @@ final class NotchPanel: NSObject {
             view = levelView
             verticalInset = 8
         case .keyboardLayout(let change):
-            let keyboard = KeyboardLayoutView(change)
-            size = NSSize(width: max(166, ceil(keyboard.fittingSize.width) + 24), height: 39)
+            let keyboard = KeyboardLayoutView(change, animated: !reducedMotion)
+            layoutHUD = keyboard
+            size = NSSize(width: keyboard.panelWidth, height: 39)
             view = keyboard
             verticalInset = 7
-            horizontalInset = 12
+            horizontalInset = KeyboardLayoutView.inset
         case .summary(let notices, let files, let downloads, let message):
             let messages = OverlayButton(title: "Уведомления · \(notices)", target: self, action: #selector(revealInbox))
             let items = OverlayButton(title: "Файлы · \(files)", target: self, action: #selector(revealFiles))
@@ -1161,43 +1173,88 @@ final class NotchChrome: NSView {
 
 }
 
-private final class KeyboardLayoutView: NSView {
-    init(_ change: KeyboardLayoutChange) {
+final class KeyboardLayoutView: NSView {
+    private let previous = label("", size: 13, weight: .semibold, muted: true)
+    private let selected = label("", size: 13, weight: .bold)
+    private let left = NSView()
+    private let right = NSView()
+    static let inset: CGFloat = 12
+    private let globeWidth: CGFloat = 19
+    private let spacing: CGFloat = 8
+    private let arrowWidth: CGFloat = 15
+    var panelWidth: CGFloat { max(166, ceil(fittingSize.width) + 2 * Self.inset) }
+
+    init(_ change: KeyboardLayoutChange, animated: Bool = false) {
         super.init(frame: .zero)
         let globe = NSImageView(image: symbol("globe", size: 15))
         globe.contentTintColor = .white
-        globe.widthAnchor.constraint(equalToConstant: 19).isActive = true
-        let previous = label(change.previous.abbreviation, size: 13, weight: .semibold, muted: true)
-        previous.alignment = .center
-        previous.widthAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
+        globe.widthAnchor.constraint(equalToConstant: globeWidth).isActive = true
         let arrow = NSImageView(image: symbol("arrow.right", size: 10))
-        arrow.contentTintColor = NSColor.white.withAlphaComponent(0.55)
-        arrow.widthAnchor.constraint(equalToConstant: 15).isActive = true
-        let selected = label(change.selected.abbreviation, size: 13, weight: .bold)
-        selected.alignment = .center
-        let pill = NSView()
-        pill.wantsLayer = true
-        pill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.17).cgColor
-        pill.layer?.cornerRadius = 9
-        pill.layer?.cornerCurve = .continuous
-        pill.widthAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
-        pill.heightAnchor.constraint(equalToConstant: 25).isActive = true
-        selected.translatesAutoresizingMaskIntoConstraints = false
-        pill.addSubview(selected)
-        NSLayoutConstraint.activate([
-            selected.centerXAnchor.constraint(equalTo: pill.centerXAnchor),
-            selected.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
-            selected.widthAnchor.constraint(lessThanOrEqualTo: pill.widthAnchor, constant: -10)
-        ])
-        previous.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        pin(stack([globe, previous, arrow, pill], spacing: 8))
+        arrow.contentTintColor = .white.withAlphaComponent(0.55)
+        arrow.widthAnchor.constraint(equalToConstant: arrowWidth).isActive = true
+        for (slot, text) in [(left, previous), (right, selected)] {
+            slot.wantsLayer = true
+            slot.layer?.cornerRadius = 9
+            slot.layer?.cornerCurve = .continuous
+            slot.layer?.backgroundColor = NSColor(white: slot === right ? 0.17 : 0, alpha: 1).cgColor
+            // The incoming code passes in front of the old one and the arrow.
+            slot.layer?.zPosition = slot === right ? 2 : 1
+            text.alignment = .center
+            text.translatesAutoresizingMaskIntoConstraints = false
+            slot.addSubview(text)
+            NSLayoutConstraint.activate([
+                slot.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
+                slot.heightAnchor.constraint(equalToConstant: 25),
+                text.centerXAnchor.constraint(equalTo: slot.centerXAnchor),
+                text.centerYAnchor.constraint(equalTo: slot.centerYAnchor),
+                text.widthAnchor.constraint(lessThanOrEqualTo: slot.widthAnchor, constant: -10)
+            ])
+        }
+        pin(stack([globe, left, arrow, right], spacing: spacing))
+        left.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
-        setAccessibilityLabel("Раскладка \(change.selected.abbreviation)")
+        update(change, animated: animated, opening: true)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    func update(_ change: KeyboardLayoutChange, animated: Bool, opening: Bool = false) {
+        previous.stringValue = change.previous.abbreviation
+        selected.stringValue = change.selected.abbreviation
+        setAccessibilityLabel("Раскладка \(change.selected.abbreviation)")
+        guard let lhs = left.layer, let rhs = right.layer else { return }
+        let visibleLeft = lhs.presentation() ?? lhs
+        let visibleRight = rhs.presentation() ?? rhs
+        // Both slots have equal width, even for three-letter input sources.
+        let slotWidth = (panelWidth - 2 * Self.inset - globeWidth - arrowWidth - 3 * spacing) / 2
+        let distance = slotWidth + arrowWidth + 2 * spacing
+        let offset = max(0, min(distance, distance + visibleRight.transform.m41))
+        let leftColor = visibleLeft.backgroundColor
+        let rightColor = visibleRight.backgroundColor
+        for layer in [lhs, rhs] { layer.removeAnimation(forKey: "layoutSwap") }
+        guard animated, offset > 0.5 else { return }
+        let duration = 0.24 * max(0.35, Double(offset / distance))
+        let start = CACurrentMediaTime() + (opening ? 0.085 : 0)
+        for (layer, x, color) in [(lhs, offset, rightColor), (rhs, -offset, leftColor)] {
+            let slide = CABasicAnimation(keyPath: "transform.translation.x")
+            slide.fromValue = x
+            slide.toValue = 0
+            let tint = CABasicAnimation(keyPath: "backgroundColor")
+            tint.fromValue = color
+            tint.toValue = layer.backgroundColor
+            let group = CAAnimationGroup()
+            slide.duration = duration
+            tint.duration = duration
+            group.animations = [slide, tint]
+            group.duration = duration
+            group.beginTime = layer.convertTime(start, from: nil)
+            group.fillMode = .backwards
+            group.timingFunction = CAMediaTimingFunction(controlPoints: 0.35, 0, 0.2, 1)
+            layer.add(group, forKey: "layoutSwap")
+        }
+    }
 }
 
 private final class LevelView: NSView {
